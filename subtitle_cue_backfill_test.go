@@ -127,16 +127,56 @@ func TestUnchangedSubtitleCueBackfillPostgres(t *testing.T) {
 	if count != 4 || scan != request.ScanID {
 		t.Fatalf("fingerprint record changed: chunk_count=%d scan_id=%s", count, scan)
 	}
+	// A cache database error is not a confirmed miss and must not trigger work.
+	if _, err := pool.Exec(ctx, `ALTER TABLE subtitle_cue_cache RENAME TO unavailable_cues`); err != nil {
+		t.Fatal(err)
+	}
+	result, err := app.indexSubtitleSource(ctx, request)
+	if err != nil || result.UnchangedTracks != 1 || result.FailedTracks != 0 || downloads.Load() != 1 {
+		t.Fatalf("unavailable cache: result=%+v err=%v downloads=%d", result, err, downloads.Load())
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE unavailable_cues RENAME TO subtitle_cue_cache`); err != nil {
+		t.Fatal(err)
+	}
+	// A changed semantic index must fetch the sidecar even if browse populated
+	// the cache under the same metadata revision.
+	app.storeSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex, []SubtitleEntry{{Start: 1000, End: 2000, Text: "stale dialogue"}})
+	if _, err := pool.Exec(ctx, `UPDATE subtitle_index_sources SET fingerprint='old'`); err != nil {
+		t.Fatal(err)
+	}
+	var embeddingBody atomic.Value
+	embeddingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		embeddingBody.Store(string(body))
+		http.Error(w, "injected embedding failure", http.StatusInternalServerError)
+	}))
+	defer embeddingServer.Close()
+	app.subtitleSearch.embeddings = &teiClient{url: embeddingServer.URL, provider: embeddingsProviderTEI, dimensions: 1, client: embeddingServer.Client()}
+	result, err = app.indexSubtitleSource(ctx, request)
+	body, _ := embeddingBody.Load().(string)
+	if err == nil || !strings.Contains(body, "backfilled dialogue") || strings.Contains(body, "stale dialogue") || downloads.Load() != 2 {
+		t.Fatalf("changed sidecar: result=%+v err=%v embedding=%q downloads=%d", result, err, body, downloads.Load())
+	}
+	entries, ok := app.readStoredSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex)
+	if !ok || len(entries) != 1 || entries[0].Text != "backfilled dialogue" {
+		t.Fatalf("fresh sidecar not stored before failed embedding: %#v, found %v", entries, ok)
+	}
+	if err := pool.QueryRow(ctx, `SELECT chunk_count FROM subtitle_index_sources`).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("failed embedding changed existing index: count=%d err=%v", count, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE subtitle_index_sources SET fingerprint=$1`, fingerprint); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `DELETE FROM subtitle_cue_cache`); err != nil {
 		t.Fatal(err)
 	}
 	failDownload.Store(true)
-	result, err := app.indexSubtitleSource(ctx, request)
+	result, err = app.indexSubtitleSource(ctx, request)
 	if err != nil || result.UnchangedTracks != 1 || result.Indexed != 0 || result.FailedTracks != 0 || result.EmptyTracks != 0 || result.UnsupportedTracks != 0 {
 		t.Fatalf("failed warm-only download changed result: %+v, err %v", result, err)
 	}
-	if downloads.Load() != 2 {
-		t.Fatalf("failed warm-only download count = %d, want 2", downloads.Load())
+	if downloads.Load() != 3 {
+		t.Fatalf("failed warm-only download count = %d, want 3", downloads.Load())
 	}
 	if err := pool.QueryRow(ctx, `SELECT chunk_count FROM subtitle_index_sources`).Scan(&count); err != nil || count != 4 {
 		t.Fatalf("failed warm-only download changed fingerprint: count=%d err=%v", count, err)

@@ -85,6 +85,32 @@ CREATE TABLE subtitle_shared_chunks (machine_identifier text, section_uuid text,
 		t.Fatal(err)
 	}
 	check(ready, 2)
+	// A row lock blocks garbage collection, but must not block committing the
+	// visibility restoration or endanger the prior ready generation.
+	lockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockTx.Rollback(ctx)
+	if _, err := lockTx.Exec(ctx, `SELECT 1 FROM subtitle_shared_chunks WHERE scan_id=$1 FOR UPDATE`, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.abortSharedSubtitleScan(ctx, "section", current); err == nil {
+		t.Fatal("expected bounded garbage collection to fail on locked chunk")
+	}
+	var gotScan, gotReady string
+	if err := pool.QueryRow(ctx, `SELECT scan_id::text, ready_scan_id::text FROM subtitle_shared_sections`).Scan(&gotScan, &gotReady); err != nil {
+		t.Fatal(err)
+	}
+	if gotScan != ready || gotReady != ready {
+		t.Fatalf("scan=%s ready=%s; want prior ready %s", gotScan, gotReady, ready)
+	}
+	check(ready, 2)
+	if err := lockTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Restore the active generation for the publication rollback assertions.
+	exec(`UPDATE subtitle_shared_sections SET scan_id=$1`, current)
 	// Force the final delete to fail after the section update and chunk cleanup.
 	exec(`CREATE FUNCTION fail_prune() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$`)
 	exec(`CREATE TRIGGER fail_prune BEFORE DELETE ON subtitle_shared_sources FOR EACH ROW EXECUTE FUNCTION fail_prune()`)

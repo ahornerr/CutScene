@@ -180,13 +180,16 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 			result.Skipped = append(result.Skipped, subtitleSearchSkipped{plan.PublicIndex, "unchanged subtitle track"})
 			result.UnchangedTracks++
 			if stream.Type == "text" && isEnglishSubtitleStream(stream) {
-				if _, found := a.readStoredSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex); !found {
+				if present, known := a.subtitleCuesPresent(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex); known && !present {
 					warmOnly[plan.PublicIndex] = true
 					if stream.External {
 						changedExternal = append(changedExternal, plan)
 					} else {
 						changed = append(changed, plan)
 					}
+				}
+				if ctx.Err() != nil {
+					return result, ctx.Err()
 				}
 			}
 			continue
@@ -239,29 +242,25 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 	}
 	for _, plan := range changedExternal {
 		var entries []SubtitleEntry
-		found := false
-		if !warmOnly[plan.PublicIndex] {
-			entries, found = a.readStoredSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex)
-		}
 		var downloadErr error
-		if !found {
-			subtitle, selectErr := selectSubtitleSource(part.Stream, plan.PublicIndex)
-			if selectErr != nil {
-				downloadErr = selectErr
-			} else if UserFromContext(ctx) != nil && AuthTokenFromContext(ctx) != nil {
-				access, resolver, accessErr := a.callerPlexAccess(ctx, "")
-				if accessErr != nil {
-					downloadErr = accessErr
-				} else {
-					entries, downloadErr = a.downloadSubtitleWithAccess(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), access, resolver)
-				}
+		// A sidecar can be replaced in place without changing Plex metadata.
+		// Never use browse-cached cues to generate new semantic chunks.
+		subtitle, selectErr := selectSubtitleSource(part.Stream, plan.PublicIndex)
+		if selectErr != nil {
+			downloadErr = selectErr
+		} else if UserFromContext(ctx) != nil && AuthTokenFromContext(ctx) != nil {
+			access, resolver, accessErr := a.callerPlexAccess(ctx, "")
+			if accessErr != nil {
+				downloadErr = accessErr
 			} else {
-				token := a.plexSourceToken(ctx, AuthTokenFromContext(ctx) != nil)
-				entries, downloadErr = a.downloadSubtitleWithToken(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), token)
+				entries, downloadErr = a.downloadSubtitleWithAccess(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), access, resolver)
 			}
-			if downloadErr == nil {
-				a.storeSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex, entries)
-			}
+		} else {
+			token := a.plexSourceToken(ctx, AuthTokenFromContext(ctx) != nil)
+			entries, downloadErr = a.downloadSubtitleWithToken(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), token)
+		}
+		if downloadErr == nil {
+			a.storeSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex, entries)
 		}
 		if downloadErr != nil {
 			if ctx.Err() != nil {

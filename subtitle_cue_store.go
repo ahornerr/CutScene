@@ -75,6 +75,23 @@ func (a *Application) subtitleCueStoreKey(ctx context.Context, ratingKey string,
 	return caller, revision, revision != ""
 }
 
+// subtitleCuesPresent checks only indexed metadata, without fetching or decoding
+// the cue payload. known is false when the cache cannot be consulted.
+func (a *Application) subtitleCuesPresent(ctx context.Context, ratingKey string, metadata *components.Metadata, media *components.Media, part *components.Part, publicIndex int) (present, known bool) {
+	caller, revision, ok := a.subtitleCueStoreKey(ctx, ratingKey, metadata, media, part, publicIndex)
+	if !ok {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, subtitleCueReadTimeout)
+	defer cancel()
+	err := a.subtitleSearch.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM subtitle_cue_cache
+WHERE machine_identifier=$1 AND caller_id=$2 AND rating_key=$3 AND media_id=$4 AND part_id=$5
+AND subtitle_index=$6 AND revision=$7 AND stored_at > NOW() - INTERVAL '30 days'
+AND logical_bytes > 0 AND logical_bytes <= $8 AND octet_length(cues) <= $8)`,
+		a.machineIdentifier, caller, ratingKey, media.ID, part.ID, publicIndex, revision, subtitleCueMaxBytes).Scan(&present)
+	return present, err == nil
+}
+
 // Call only after authorizing the caller for this exact media source.
 func (a *Application) readStoredSubtitleCues(ctx context.Context, ratingKey string, metadata *components.Metadata, media *components.Media, part *components.Part, publicIndex int) ([]SubtitleEntry, bool) {
 	caller, revision, ok := a.subtitleCueStoreKey(ctx, ratingKey, metadata, media, part, publicIndex)
