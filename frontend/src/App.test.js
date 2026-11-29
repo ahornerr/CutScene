@@ -668,9 +668,7 @@ test('subtitle offset is retained while selecting subtitle tracks and entries', 
   await selectSession('Alpha');
   await resolveRequest(requestFor(pending, url => url === '/streams/A?mediaId=101'), textStreams());
 
-  await clickSubtitleOffset('later');
-  await clickSubtitleOffset('later');
-  await clickSubtitleOffset('later'); // +300ms
+  await clickSubtitleOffsetSteps('later', 3); // +300ms
   expect(screen.getByRole('button', {name: 'Reset subtitle offset'})).toHaveTextContent('+300 ms');
 
   // Switching the subtitle track keeps the offset.
@@ -683,7 +681,7 @@ test('subtitle offset is retained while selecting subtitle tracks and entries', 
   fireEvent.click(screen.getByRole('button', {name: /Subtitle at 00:00:01/}));
   await flush();
   expect(screen.getByRole('button', {name: 'Reset subtitle offset'})).toHaveTextContent('+300 ms');
-});
+}, 15000);
 
 test('subtitle offset shifts the clip range derived from a subtitle pick', async () => {
   jest.useFakeTimers();

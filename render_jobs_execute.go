@@ -89,7 +89,7 @@ func (a *Application) executeRenderSpec(ctx context.Context, spec renderJobSpec,
 					return "", newRenderStageFailure("subtitle", "subtitle_unavailable", issueErr)
 				}
 				defer releaseCapability()
-				releaseFFmpeg, acquireErr := a.acquireFFmpeg(ctx)
+				releaseFFmpeg, acquireErr := a.acquireSubtitleExtract(ctx)
 				if acquireErr != nil {
 					return "", classifyRenderStageError("subtitle", acquireErr)
 				}
@@ -107,7 +107,7 @@ func (a *Application) executeRenderSpec(ctx context.Context, spec renderJobSpec,
 				}
 				goto subtitleReady
 			}
-			release, err := a.acquireFFmpeg(ctx)
+			release, err := a.acquireSubtitleExtract(ctx)
 			if err != nil {
 				return "", classifyRenderStageError("subtitle", err)
 			}

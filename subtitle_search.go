@@ -28,23 +28,23 @@ import (
 // subtitle_search_embeddings.go, subtitle_search_index.go, and
 // subtitle_search_query.go respectively.
 const (
-	defaultSubtitleEmbeddingDimensions     = 768
-	subtitleEmbeddingDimensions            = defaultSubtitleEmbeddingDimensions
-	minSubtitleEmbeddingDimensions         = 1
-	maxSubtitleEmbeddingDimensions         = 2000
-	defaultSubtitleEmbeddingBatchSize      = 32
-	minSubtitleEmbeddingBatchSize          = 1
-	maxSubtitleEmbeddingBatchSize          = 512
-	defaultSubtitleEmbeddingConcurrency    = 2
-	minSubtitleEmbeddingConcurrency        = 1
-	maxSubtitleEmbeddingConcurrency        = 32
-	subtitleEmbeddingBatchSize             = defaultSubtitleEmbeddingBatchSize
-	maxSharedSubtitleCandidates            = 200
-	maxSharedSubtitleSourceChecks          = 100
-	maxSharedSubtitleAuthorizedHits        = 50
-	sharedSubtitleAuthorizationTimeout     = 10 * time.Second
-	maxSubtitleLexicalCandidates           = 200
-	maxSubtitleSemanticCandidates          = 200
+	defaultSubtitleEmbeddingDimensions  = 768
+	subtitleEmbeddingDimensions         = defaultSubtitleEmbeddingDimensions
+	minSubtitleEmbeddingDimensions      = 1
+	maxSubtitleEmbeddingDimensions      = 2000
+	defaultSubtitleEmbeddingBatchSize   = 32
+	minSubtitleEmbeddingBatchSize       = 1
+	maxSubtitleEmbeddingBatchSize       = 512
+	defaultSubtitleEmbeddingConcurrency = 2
+	minSubtitleEmbeddingConcurrency     = 1
+	maxSubtitleEmbeddingConcurrency     = 32
+	subtitleEmbeddingBatchSize          = defaultSubtitleEmbeddingBatchSize
+	maxSharedSubtitleCandidates         = 200
+	maxSharedSubtitleSourceChecks       = 100
+	maxSharedSubtitleAuthorizedHits     = 50
+	sharedSubtitleAuthorizationTimeout  = 10 * time.Second
+	maxSubtitleLexicalCandidates        = 200
+	maxSubtitleSemanticCandidates       = 200
 	// Keep result windows focused enough to open directly as short clips.
 	// Subtitle timing still determines the exact duration.
 	subtitleChunkMaxRunes            = 400

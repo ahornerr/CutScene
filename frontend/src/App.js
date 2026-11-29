@@ -1,5 +1,5 @@
 import './App.css';
-import {useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from "react";
 import {
   Box, Button, Container, Stack, Toolbar, Typography,
 } from "@mui/material";
@@ -669,18 +669,29 @@ function App() {
   }, [audioMode])
 
   // ---------------------------------------------------------------- derived subtitle state
-  const filteredSubtitleEntries = useMemo(() => {
-    if (!subtitleSearch.trim()) return []
-    const lower = subtitleSearch.toLowerCase()
-    return subtitleEntries
-      .map((e, idx) => ({...e, _fullIdx: idx}))
-      .filter(e => stripSubtitleMarkup(e.text).toLowerCase().includes(lower))
-  }, [subtitleEntries, subtitleSearch])
+  const deferredSubtitleSearch = useDeferredValue(subtitleSearch)
 
   const fullEntriesWithIdx = useMemo(
-    () => subtitleEntries.map((e, idx) => ({...e, _fullIdx: idx})),
+    () => subtitleEntries.map((e, idx) => {
+      const plainText = stripSubtitleMarkup(e.text)
+      return {
+        ...e,
+        _fullIdx: idx,
+        _plainText: plainText,
+        _searchText: plainText.toLowerCase(),
+        _formattedStart: millisToDuration(e.start),
+      }
+    }),
     [subtitleEntries]
   )
+
+  const filteredSubtitleEntries = useMemo(() => {
+    if (!deferredSubtitleSearch.trim()) return []
+    const lower = deferredSubtitleSearch.toLowerCase()
+    return fullEntriesWithIdx.filter(e => e._searchText.includes(lower))
+  }, [fullEntriesWithIdx, deferredSubtitleSearch])
+
+  const handleClearSubtitleSearch = useCallback(() => setSubtitleSearch(''), [])
 
   const subtitleSelectionRange = useMemo(() => {
     if (subtitleAnchor < 0) return {from: -1, to: -1}
@@ -1469,15 +1480,15 @@ const handleLibraryAuthRequired = useCallback(() => setNeedsAuth(true), [])
               onSubtitleChange={setSelectedSubtitle}
               streamsLoading={streamsLoading}
               streamsError={streamsError}
-              listMode={subtitleSearch.trim() ? 'search' : 'full'}
-              listEntries={subtitleSearch.trim() ? filteredSubtitleEntries : fullEntriesWithIdx}
+              listMode={deferredSubtitleSearch.trim() ? 'search' : 'full'}
+              listEntries={deferredSubtitleSearch.trim() ? filteredSubtitleEntries : fullEntriesWithIdx}
               totalCount={subtitleEntries.length}
               anchor={subtitleAnchor}
               selectionRange={subtitleSelectionRange}
               onPick={handleSubtitlePick}
               search={subtitleSearch}
               onSearchChange={setSubtitleSearch}
-              onClearSearch={() => setSubtitleSearch('')}
+              onClearSearch={handleClearSubtitleSearch}
               loading={subtitlesLoading}
               error={subtitlesError}
               listRef={subtitleListRef}
