@@ -254,14 +254,17 @@ func (a *API) getCurrentSubtitleIndexJob(ctx fiber.Ctx) error {
 }
 
 func (a *API) validateAuthToken(ctx fiber.Ctx, sess *session.Session, authToken string) error {
-	sess.Set(sessKeyAuthToken, authToken)
-
 	newCtx := ContextWithAuthToken(ctx.UserContext(), authToken)
 
 	// TODO: Probably not necessary to do auth so frequently
 	user, err := a.getValidatedUser(newCtx)
 	if err != nil {
+		sess.Delete(sessKeyAuthToken)
+		sess.Delete(sessKeyUser)
 		if errors.Is(err, ErrUserNotInvited) {
+			sess.Delete(sessKeyClientID)
+			sess.Delete(sessKeyPinID)
+			sess.Delete(sessKeyAuthUrl)
 			if err := sess.Save(); err != nil {
 				return err
 			}
@@ -281,6 +284,7 @@ func (a *API) validateAuthToken(ctx fiber.Ctx, sess *session.Session, authToken 
 		return fmt.Errorf("verification of auth token failed: %w", err)
 	}
 
+	sess.Set(sessKeyAuthToken, authToken)
 	sess.Set(sessKeyUser, *user)
 
 	if err := sess.Save(); err != nil {
@@ -313,12 +317,11 @@ func (a *API) authMiddleware(ctx fiber.Ctx) error {
 	}
 
 	authToken, ok := sess.Get(sessKeyAuthToken).(string)
-	if !ok {
+	if !ok || authToken == "" {
 		if token := AuthTokenFromContext(ctx.UserContext()); token != nil && *token != "" {
 			return a.validateAuthToken(ctx, sess, *token)
 		}
-	}
-	if ok {
+	} else {
 		return a.validateAuthToken(ctx, sess, authToken)
 	}
 
@@ -370,6 +373,9 @@ func (a *API) validateAuthTokenJSON(ctx fiber.Ctx, sess *session.Session, authTo
 	newCtx := ContextWithAuthToken(ctx.UserContext(), authToken)
 	user, err := a.getValidatedUser(newCtx)
 	if err != nil || user == nil || user.Uuid == "" {
+		sess.Delete(sessKeyAuthToken)
+		sess.Delete(sessKeyUser)
+		_ = sess.Save()
 		return renderAPIErrorCode(ctx, http.StatusUnauthorized, "authentication_required", "authentication required")
 	}
 	sess.Set(sessKeyAuthToken, authToken)
@@ -402,6 +408,10 @@ func (a *API) authUrl(ctx fiber.Ctx) error {
 
 	authUrl := fmt.Sprintf("https://app.plex.tv/auth#?%s", values.Encode())
 
+	// Clear any previously stored token/user so a fresh login is not shadowed
+	// by an expired or uninvited session token when Plex redirects back.
+	sess.Delete(sessKeyAuthToken)
+	sess.Delete(sessKeyUser)
 	sess.Set(sessKeyClientID, clientId)
 	sess.Set(sessKeyPinID, strconv.FormatInt(pinResp.ID, 10))
 	sess.Set(sessKeyAuthUrl, authUrl)
@@ -414,11 +424,6 @@ func (a *API) authUrl(ctx fiber.Ctx) error {
 }
 
 func (a *API) Start() error {
-	defer func() {
-		if a.app != nil {
-			_ = a.app.Close()
-		}
-	}()
 	return a.http.Listen(a.config.API.ListenAddr)
 }
 
@@ -693,11 +698,17 @@ func (a *API) thumb(ctx fiber.Ctx) error {
 
 	defer respBody.Close()
 
+	data, err := io.ReadAll(io.LimitReader(respBody, maxClipArtworkBytes+1))
+	if err != nil || int64(len(data)) > maxClipArtworkBytes {
+		return renderAPIErrorCode(ctx, http.StatusServiceUnavailable, "thumbnail_unavailable", "thumbnail is unavailable")
+	}
+
 	if contentType != "" {
 		ctx.Set("Content-Type", contentType)
 	}
+	ctx.Set("X-Content-Type-Options", "nosniff")
 
-	_, _ = io.Copy(ctx.Response().BodyWriter(), respBody)
+	_, _ = ctx.Response().BodyWriter().Write(data)
 
 	return nil
 }
@@ -1211,14 +1222,13 @@ func (a *API) previewStream(ctx fiber.Ctx) error {
 		if hasLocalFile {
 			fileURL = localPartFile
 		}
+	} else if hasLocalFile {
+		fileURL = localPartFile
 	} else {
-		fileURL = fmt.Sprintf("%s%s?X-Plex-Token=%s",
-			a.config.Plex.Host,
-			previewPart.Key,
-			a.app.plexSourceToken(operationCtx, false),
-		)
-		if hasLocalFile {
-			fileURL = localPartFile
+		var urlErr error
+		fileURL, urlErr = a.app.buildPlexSourceURL(previewPart.Key, a.app.plexSourceToken(operationCtx, false))
+		if urlErr != nil {
+			return newPreviewUpstreamFailure("Plex media source is invalid", urlErr)
 		}
 	}
 

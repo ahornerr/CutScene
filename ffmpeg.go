@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 )
 
 type Codec string
@@ -318,7 +317,7 @@ func buildTranscodeArgs(spec transcodeSpec, inputArgs, outputArgs ffmpeg.KwArgs)
 		outputArgs["map_chapters"] = -1
 	}
 	if spec.StripInputMetadata {
-		outputArgs["map_metadata"] = 0
+		outputArgs["map_metadata"] = -1
 	}
 	if len(spec.MetadataTags) > 0 {
 		outputArgs["metadata"] = spec.MetadataTags
@@ -670,7 +669,15 @@ func ExtractSubtitleFull(url string, subtitleIndex int) (string, error) {
 }
 
 func ExtractSubtitleFullContext(ctx context.Context, url string, subtitleIndex int) (string, error) {
-	tmpFile := fmt.Sprintf("/tmp/cutscene_subfull_%d.srt", time.Now().UnixNano())
+	tmpHandle, err := os.CreateTemp("", "cutscene_subfull_*.srt")
+	if err != nil {
+		return "", err
+	}
+	tmpFile := tmpHandle.Name()
+	if err := tmpHandle.Close(); err != nil {
+		_ = os.Remove(tmpFile)
+		return "", err
+	}
 
 	inputArgs := ffmpeg.KwArgs{
 		"hide_banner":     "",
@@ -690,7 +697,7 @@ func ExtractSubtitleFullContext(ctx context.Context, url string, subtitleIndex i
 	errBuff := &boundedBuffer{max: 64 << 10}
 	input := ffmpeg.Input(url, inputArgs)
 	output := ffmpeg.OutputContext(ctx, []*ffmpeg.Stream{input}, tmpFile, outputArgs)
-	err := output.
+	err = output.
 		OverWriteOutput().
 		WithErrorOutput(errBuff).
 		Run()

@@ -302,6 +302,13 @@ func NewApplication(config Config) (*Application, error) {
 		cancelLifetime()
 		return nil, resolverErr
 	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = app.Close()
+		}
+	}()
+
 	app.subtitleJobs = newSubtitleIndexJobManager(app)
 	if config.SemanticSearch.Enabled {
 		searchCtx, cancelSearch := context.WithTimeout(context.Background(), 15*time.Second)
@@ -317,6 +324,9 @@ func NewApplication(config Config) (*Application, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not get server identity: %w", err)
 	}
+	if identity == nil || identity.Object == nil || identity.Object.MediaContainer == nil || identity.Object.MediaContainer.MachineIdentifier == nil || strings.TrimSpace(*identity.Object.MediaContainer.MachineIdentifier) == "" {
+		return nil, errors.New("could not get server identity: missing machine identifier")
+	}
 
 	app.machineIdentifier = *identity.Object.MediaContainer.MachineIdentifier
 	// Admin-scoped discovery seeds the resolver's trusted HTTPS intersection.
@@ -328,7 +338,6 @@ func NewApplication(config Config) (*Application, error) {
 
 	if config.SemanticSearch.Enabled {
 		if err := app.subtitleJobs.recoverPersistedJobs(); err != nil {
-			app.subtitleSearch.close()
 			return nil, err
 		}
 	}
@@ -336,6 +345,9 @@ func NewApplication(config Config) (*Application, error) {
 	tokenDetails, err := app.plexAdmin.Authentication.GetTokenDetails(context.Background(), operations.GetTokenDetailsRequest{})
 	if err != nil {
 		return nil, fmt.Errorf("could not get token details: %w", err)
+	}
+	if tokenDetails == nil || tokenDetails.UserPlexAccount == nil {
+		return nil, errors.New("could not get token details: missing user account")
 	}
 
 	app.ownerEmail = tokenDetails.UserPlexAccount.Email
@@ -383,13 +395,13 @@ func NewApplication(config Config) (*Application, error) {
 		return nil
 	})
 	if err != nil {
-		_ = app.clipStore.close()
 		return nil, fmt.Errorf("could not initialize render jobs: %w", err)
 	}
 	if app.subtitleSearch != nil {
 		app.startSubtitleSearchIndexMigration()
 	}
 
+	initialized = true
 	return app, nil
 }
 
@@ -1447,8 +1459,20 @@ func (a *Application) resolveLocalRawPath(rawPath string) (string, bool) {
 			to := a.config.Plex.PathMappings[from]
 			from = strings.TrimSpace(from)
 			to = strings.TrimSpace(to)
-			if from != "" && to != "" && strings.HasPrefix(candidate, from) {
-				rel := strings.TrimPrefix(candidate, from)
+			if from == "" || to == "" {
+				continue
+			}
+			cleanFrom := strings.TrimRight(from, "/")
+			if cleanFrom == "" {
+				cleanFrom = "/"
+			}
+			if cleanFrom == "/" && strings.HasPrefix(candidate, "/") {
+				rel := strings.TrimPrefix(candidate, "/")
+				candidate = filepath.Join(to, rel)
+				break
+			}
+			if candidate == cleanFrom || strings.HasPrefix(candidate, cleanFrom+"/") {
+				rel := strings.TrimPrefix(candidate, cleanFrom)
 				rel = strings.TrimPrefix(rel, "/")
 				candidate = filepath.Join(to, rel)
 				break
@@ -1503,7 +1527,10 @@ func (a *Application) downloadSubtitleWithAccess(ctx context.Context, streamKey,
 		return nil, fmt.Errorf("subtitle download returned status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLibraryResponseBytes+1))
-	if err != nil || len(body) > maxLibraryResponseBytes {
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxLibraryResponseBytes {
 		return nil, errors.New("subtitle response exceeds size limit")
 	}
 	return parseSubtitleBody(body, codec)
@@ -1771,37 +1798,57 @@ func (a *Application) Thumb(ctx context.Context, thumb string) (io.ReadCloser, s
 		return nil, "", fmt.Errorf("%w: invalid path structure", errThumbValidation)
 	}
 
-	token := a.plexSourceToken(ctx, AuthTokenFromContext(ctx) != nil)
-	transcodeURL := fmt.Sprintf("%s/photo/:/transcode?width=320&height=320&url=%s",
-		baseOrigin.String(),
-		url.QueryEscape(targetPath),
-	)
+	transcodePath := fmt.Sprintf("/photo/:/transcode?width=320&height=320&url=%s", url.QueryEscape(targetPath))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, transcodeURL, nil)
-	if err != nil {
-		return nil, "", err
-	}
-	if token != "" {
-		req.Header.Set("X-Plex-Token", token)
-	}
-	req.Header.Set("Accept", "image/*")
+	var resp *http.Response
+	if AuthTokenFromContext(ctx) != nil {
+		access, resolver, accessErr := a.callerPlexAccess(ctx, "")
+		if accessErr != nil {
+			return nil, "", errors.New("caller Plex access is unavailable")
+		}
+		thumbCtx, cancelThumb := context.WithTimeout(ctx, thumbnailProxyTimeout)
+		req, reqErr := newPlexRequest(thumbCtx, access, http.MethodGet, transcodePath)
+		if reqErr != nil {
+			cancelThumb()
+			return nil, "", reqErr
+		}
+		req.Header.Set("Accept", "image/*")
+		resp, err = resolver.DoPlexRequest(thumbCtx, access, req)
+		if err != nil {
+			cancelThumb()
+			return nil, "", err
+		}
+		resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelThumb}
+	} else {
+		token := a.plexSourceToken(ctx, false)
+		transcodeURL := baseOrigin.String() + transcodePath
 
-	client := &http.Client{
-		Timeout: thumbnailProxyTimeout,
-		CheckRedirect: func(next *http.Request, via []*http.Request) error {
-			if len(via) == 0 {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, transcodeURL, nil)
+		if reqErr != nil {
+			return nil, "", reqErr
+		}
+		if token != "" {
+			req.Header.Set("X-Plex-Token", token)
+		}
+		req.Header.Set("Accept", "image/*")
+
+		client := &http.Client{
+			Timeout: thumbnailProxyTimeout,
+			CheckRedirect: func(next *http.Request, via []*http.Request) error {
+				if len(via) == 0 {
+					return nil
+				}
+				if !samePlexOrigin(baseOrigin, next.URL) {
+					return errors.New("thumbnail redirect leaves configured Plex origin")
+				}
 				return nil
-			}
-			if !samePlexOrigin(baseOrigin, next.URL) {
-				return errors.New("thumbnail redirect leaves configured Plex origin")
-			}
-			return nil
-		},
-	}
+			},
+		}
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", err
+		resp, err = client.Do(req)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1810,6 +1857,29 @@ func (a *Application) Thumb(ctx context.Context, thumb string) (io.ReadCloser, s
 		return nil, "", fmt.Errorf("thumbnail proxy returned status %d: %s", resp.StatusCode, string(body))
 	}
 
-	contentType := resp.Header.Get("Content-Type")
-	return resp.Body, contentType, nil
+	contentType, _, parseErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if parseErr != nil {
+		resp.Body.Close()
+		return nil, "", errors.New("thumbnail proxy returned invalid content type")
+	}
+	switch strings.ToLower(contentType) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+	default:
+		resp.Body.Close()
+		return nil, "", fmt.Errorf("thumbnail proxy returned unsupported content type %q", contentType)
+	}
+	return resp.Body, strings.ToLower(contentType), nil
+}
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	return err
 }

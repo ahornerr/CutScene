@@ -92,6 +92,27 @@ AND logical_bytes > 0 AND logical_bytes <= $8 AND octet_length(cues) <= $8)`,
 	return present, err == nil
 }
 
+// subtitleCueBackfillNeeded returns true when an unchanged track is absent from
+// subtitle_cue_cache AND the global cache still has headroom below its row and
+// byte limits. Skipping backfill once the cache is full prevents rescans of
+// libraries with >1,000 tracks from evicting and re-extracting every track in a
+// perpetual thrashing loop.
+func (a *Application) subtitleCueBackfillNeeded(ctx context.Context, ratingKey string, metadata *components.Metadata, media *components.Media, part *components.Part, publicIndex int) bool {
+	present, known := a.subtitleCuesPresent(ctx, ratingKey, metadata, media, part, publicIndex)
+	if !known || present {
+		return false
+	}
+	capCtx, cancel := context.WithTimeout(ctx, subtitleCueReadTimeout)
+	defer cancel()
+	var rows int
+	var totalBytes int64
+	err := a.subtitleSearch.pool.QueryRow(capCtx, `SELECT COUNT(*), COALESCE(SUM(logical_bytes), 0) FROM subtitle_cue_cache WHERE stored_at > NOW() - INTERVAL '30 days'`).Scan(&rows, &totalBytes)
+	if err != nil {
+		return false
+	}
+	return rows < subtitleCueGlobalRows && totalBytes < subtitleCueGlobalBytes
+}
+
 // Call only after authorizing the caller for this exact media source.
 func (a *Application) readStoredSubtitleCues(ctx context.Context, ratingKey string, metadata *components.Metadata, media *components.Media, part *components.Part, publicIndex int) ([]SubtitleEntry, bool) {
 	caller, revision, ok := a.subtitleCueStoreKey(ctx, ratingKey, metadata, media, part, publicIndex)

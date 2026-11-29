@@ -307,22 +307,35 @@ func (r *PlexResourceResolver) Resolve(ctx context.Context, callerUUID, accountT
 		r.inFlight[key] = flight
 		r.mu.Unlock()
 
-		access, err := r.resolveUncached(ctx, callerUUID, accountToken, machineIdentifier)
-		r.mu.Lock()
-		flight.access, flight.err = access, err
-		scope := plexAccessScope{callerUUID: callerUUID, machineIdentifier: machineIdentifier}
-		stale := flight.epoch != r.epochs[scope]
-		if err == nil && !stale {
-			r.cache[key] = plexAccessCacheEntry{access: access, expires: r.now().Add(r.ttl)}
-			r.trimCacheLocked()
+		go func(f *plexAccessFlight) {
+			flightCtx, cancel := context.WithTimeout(context.Background(), 2*plexResourceTimeout)
+			defer cancel()
+			access, err := r.resolveUncached(flightCtx, callerUUID, accountToken, machineIdentifier)
+			r.mu.Lock()
+			f.access, f.err = access, err
+			scope := plexAccessScope{callerUUID: callerUUID, machineIdentifier: machineIdentifier}
+			stale := f.epoch != r.epochs[scope]
+			if err == nil && !stale {
+				r.cache[key] = plexAccessCacheEntry{access: access, expires: r.now().Add(r.ttl)}
+				r.trimCacheLocked()
+			}
+			delete(r.inFlight, key)
+			close(f.done)
+			r.mu.Unlock()
+		}(flight)
+
+		select {
+		case <-flight.done:
+			r.mu.Lock()
+			stale := flight.epoch != r.epochs[plexAccessScope{callerUUID: callerUUID, machineIdentifier: machineIdentifier}]
+			r.mu.Unlock()
+			if stale {
+				continue
+			}
+			return flight.access, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		delete(r.inFlight, key)
-		close(flight.done)
-		r.mu.Unlock()
-		if stale {
-			continue
-		}
-		return access, err
 	}
 }
 
@@ -745,7 +758,7 @@ func (r *PlexResourceResolver) doPlexOnce(ctx context.Context, access *PlexAcces
 }
 
 func isPlexAuthFailure(response *http.Response) bool {
-	return response != nil && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden)
+	return response != nil && response.StatusCode == http.StatusUnauthorized
 }
 
 func isPlexIdempotentMethod(method string) bool {

@@ -195,6 +195,7 @@ func ParseASS(data []byte) ([]SubtitleEntry, error) {
 		switch {
 		case strings.HasPrefix(lowerLine, "format:"):
 			format = splitASSFormat(line[len("format:"):])
+			startIndex, endIndex, textIndex = -1, -1, -1
 			for i, field := range format {
 				switch strings.ToLower(field) {
 				case "start":

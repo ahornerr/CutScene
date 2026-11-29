@@ -194,6 +194,7 @@ func (a *API) downloadRenderJob(ctx fiber.Ctx) error {
 	}
 	info, err := file.Stat()
 	if err != nil {
+		_ = file.Close()
 		release()
 		return renderAPIErrorCode(ctx, http.StatusGone, "render_expired", "render job has expired")
 	}

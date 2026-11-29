@@ -160,16 +160,18 @@ func (a *Application) SearchLibrary(ctx context.Context, query string) ([]Librar
 	results := make([]LibrarySearchResult, 0, minInt(len(items), maxLibrarySearchResults))
 	seen := make(map[string]struct{})
 	refetches := 0
-	for candidate, item := range items {
-		if candidate >= maxLibrarySearchCandidates {
-			break
-		}
+	videoCandidates := 0
+	for _, item := range items {
 		if len(results) >= maxLibrarySearchResults {
 			break
 		}
 		if item.Type != "movie" && item.Type != "episode" && item.Type != "show" {
 			continue
 		}
+		if videoCandidates >= maxLibrarySearchCandidates {
+			break
+		}
+		videoCandidates++
 		ratingKey := stringValue(item.RatingKey)
 		if ratingKey == "" || item.Title == "" {
 			continue

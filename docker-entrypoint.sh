@@ -39,8 +39,17 @@ if [ "$(id -u)" = "0" ]; then
     # the target uid and discards any group injected with --group-add, which
     # would leave VAAPI renders unable to open /dev/dri/renderD128.
     # Collect the current supplementary gids explicitly and pass them through.
-    extra_groups="$(id -G | tr ' ' ',')"
-    exec setpriv --reuid="$CUTSCENE_UID" --regid="$CUTSCENE_GID" --groups="$extra_groups" /cutscene "$@"
+    extra_groups=""
+    for gid in $(id -G); do
+        if [ "$gid" = "0" ] || [ "$gid" = "$CUTSCENE_GID" ]; then
+            continue
+        fi
+        extra_groups="${extra_groups:+${extra_groups},}${gid}"
+    done
+    if [ -n "$extra_groups" ]; then
+        exec setpriv --reuid="$CUTSCENE_UID" --regid="$CUTSCENE_GID" --groups="$extra_groups" /cutscene "$@"
+    fi
+    exec setpriv --reuid="$CUTSCENE_UID" --regid="$CUTSCENE_GID" --clear-groups /cutscene "$@"
 fi
 
 # Already unprivileged (for example when an operator overrides the user);

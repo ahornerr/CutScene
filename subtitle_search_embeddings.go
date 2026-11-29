@@ -74,11 +74,18 @@ func resolveQueryInstruction(cfg SemanticSearchConfig, dimensions int) string {
 	if cfg.QueryInstruction != nil {
 		return *cfg.QueryInstruction
 	}
+	provider, err := normalizeEmbeddingsProvider(cfg.EmbeddingsProvider)
+	if err != nil {
+		provider = strings.ToLower(strings.TrimSpace(cfg.EmbeddingsProvider))
+	}
 	modelLower := strings.ToLower(strings.TrimSpace(cfg.EmbeddingsModel))
+	if modelLower == "" && provider == embeddingsProviderOpenAI && dimensions == defaultSubtitleEmbeddingDimensions {
+		modelLower = strings.ToLower(openAIEmbeddingModel)
+	}
 	if strings.Contains(modelLower, "bge") {
 		return bgeQueryInstruction
 	}
-	if modelLower == "" && cfg.EmbeddingsProvider != embeddingsProviderOpenAI && dimensions == defaultSubtitleEmbeddingDimensions {
+	if modelLower == "" && dimensions == defaultSubtitleEmbeddingDimensions {
 		return bgeQueryInstruction
 	}
 	return ""
@@ -189,7 +196,8 @@ func (c *teiClient) embedRawTEI(ctx context.Context, inputs []string) ([][]float
 	payload, err := json.Marshal(struct {
 		Inputs    []string `json:"inputs"`
 		Normalize bool     `json:"normalize"`
-	}{inputs, true})
+		Truncate  bool     `json:"truncate"`
+	}{inputs, true, true})
 	if err != nil {
 		return nil, errors.New("could not encode embedding request")
 	}

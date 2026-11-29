@@ -61,4 +61,19 @@ describe('SessionCard thumbnail URL', () => {
     expect(url.searchParams.get('path')).toBe('/grandparent/thumb/9');
     unmount();
   });
+
+  test('omits SnullEnull when an episode lacks season and episode numbers', () => {
+    const {unmount} = render(
+      <SessionCard
+        session={{Key: 'ep1', type: 'episode', title: 'Special Episode', parentTitle: 'The Show'}}
+        active={false}
+        onSelect={() => {}}
+      />,
+    );
+    expect(screen.getByText('The Show')).toBeInTheDocument();
+    expect(screen.getByText('Special Episode')).toBeInTheDocument();
+    expect(screen.queryByText(/Snull|Sundefined|Enull|Eundefined/)).not.toBeInTheDocument();
+    unmount();
+  });
 });
+

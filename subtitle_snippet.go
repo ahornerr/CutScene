@@ -45,9 +45,9 @@ func truncateSubtitleSnippet(value string) string {
 	if len(runes) <= maxSubtitleSnippetRunes {
 		return strings.TrimSpace(value)
 	}
-	cut := runes[:maxSubtitleSnippetRunes]
-	if idx := strings.LastIndexByte(string(cut), ' '); idx > 0 {
-		cut = cut[:idx]
+	s := string(runes[:maxSubtitleSnippetRunes])
+	if idx := strings.LastIndexByte(s, ' '); idx > 0 {
+		s = s[:idx]
 	}
-	return strings.TrimSpace(string(cut))
+	return strings.TrimSpace(s)
 }

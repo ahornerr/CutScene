@@ -116,6 +116,7 @@ export default function LibrarySearchPanel({
       abortRef.current = null
     }
     generationRef.current += 1
+    setCommitted('')
     setLoading(false)
     setResults(null)
     setError(null)
@@ -146,7 +147,11 @@ export default function LibrarySearchPanel({
           throw error
         }
         const data = await response.json()
-        if (!Array.isArray(data)) throw new Error('Received an invalid library response.')
+        if (!Array.isArray(data)) {
+          const error = new Error('Received an invalid library response.')
+          error.kind = 'retryable'
+          throw error
+        }
         return data
       })
       .then(data => {
@@ -155,7 +160,14 @@ export default function LibrarySearchPanel({
       })
       .catch(nextError => {
         if (controller.signal.aborted || isAbortError(nextError) || hierarchyGenerationRef.current !== generation) return
-        setHierarchyError(nextError)
+        if (nextError?.kind === 'auth') {
+          setHierarchyError(null)
+          return
+        }
+        setHierarchyError({
+          kind: nextError?.kind || 'retryable',
+          message: nextError?.message || 'Couldn’t load this part of your library.',
+        })
       })
       .finally(() => {
         if (!controller.signal.aborted && hierarchyGenerationRef.current === generation) setHierarchyLoading(false)

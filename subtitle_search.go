@@ -326,7 +326,9 @@ func migrateSubtitleSearchIndexes(ctx context.Context, pool *pgxpool.Pool) error
 		return fmt.Errorf("could not acquire subtitle search index migration lock: %w", err)
 	}
 	defer func() {
-		if _, err := conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", subtitleSearchIndexMigrationLockKey); err != nil {
+		unlockCtx, cancelUnlock := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelUnlock()
+		if _, err := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", subtitleSearchIndexMigrationLockKey); err != nil {
 			log.Printf("subtitle search index migration lock release failed: %s", redactedDiagnostic(err))
 		}
 	}()
@@ -352,7 +354,7 @@ func migrateSubtitleSearchIndexes(ctx context.Context, pool *pgxpool.Pool) error
 
 func migrateSubtitleEmbeddingDimensions(ctx context.Context, pool *pgxpool.Pool, targetDimensions int) error {
 	var currentDim int32 = -1
-	_ = pool.QueryRow(ctx, `
+	if err := pool.QueryRow(ctx, `
 		SELECT COALESCE((
 			SELECT atttypmod
 			FROM pg_attribute
@@ -360,7 +362,9 @@ func migrateSubtitleEmbeddingDimensions(ctx context.Context, pool *pgxpool.Pool,
 			  AND attname = 'embedding'
 			  AND NOT attisdropped
 		), -1)
-	`).Scan(&currentDim)
+	`).Scan(&currentDim); err != nil {
+		return fmt.Errorf("could not inspect subtitle_chunks embedding dimensions: %w", err)
+	}
 
 	if currentDim > 0 && int(currentDim) != targetDimensions {
 		log.Printf("semantic search embedding dimension changed from %d to %d; migrating subtitle_chunks schema", currentDim, targetDimensions)
@@ -377,7 +381,7 @@ func migrateSubtitleEmbeddingDimensions(ctx context.Context, pool *pgxpool.Pool,
 	}
 
 	var sharedDim int32 = -1
-	_ = pool.QueryRow(ctx, `
+	if err := pool.QueryRow(ctx, `
 		SELECT COALESCE((
 			SELECT atttypmod
 			FROM pg_attribute
@@ -385,7 +389,9 @@ func migrateSubtitleEmbeddingDimensions(ctx context.Context, pool *pgxpool.Pool,
 			  AND attname = 'embedding'
 			  AND NOT attisdropped
 		), -1)
-	`).Scan(&sharedDim)
+	`).Scan(&sharedDim); err != nil {
+		return fmt.Errorf("could not inspect subtitle_shared_chunks embedding dimensions: %w", err)
+	}
 
 	if sharedDim > 0 && int(sharedDim) != targetDimensions {
 		log.Printf("semantic search embedding dimension changed from %d to %d; migrating subtitle_shared_chunks schema", sharedDim, targetDimensions)
@@ -557,13 +563,30 @@ func normalizeSubtitleSearchText(value string) string {
 }
 
 func chunkSubtitleEntries(entries []SubtitleEntry) []subtitleChunk {
+	type chunkDedupKey struct {
+		start int64
+		end   int64
+		text  string
+	}
+	seen := make(map[chunkDedupKey]struct{})
 	chunks := make([]subtitleChunk, 0)
+	appendChunk := func(chunk subtitleChunk) {
+		trimmed := strings.TrimSpace(chunk.Text)
+		if trimmed == "" {
+			return
+		}
+		chunk.Text = trimmed
+		key := chunkDedupKey{start: chunk.Start, end: chunk.End, text: chunk.Text}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		chunks = append(chunks, chunk)
+	}
 	var current subtitleChunk
 	currentRunes := 0
 	flush := func() {
-		if strings.TrimSpace(current.Text) != "" {
-			chunks = append(chunks, current)
-		}
+		appendChunk(current)
 		current = subtitleChunk{}
 		currentRunes = 0
 	}
@@ -603,7 +626,7 @@ func chunkSubtitleEntries(entries []SubtitleEntry) []subtitleChunk {
 			cut := subtitleChunkMaxRunes
 			part := strings.TrimSpace(string(runes[:cut]))
 			if part != "" {
-				chunks = append(chunks, subtitleChunk{Start: current.Start, End: current.End, Text: part})
+				appendChunk(subtitleChunk{Start: current.Start, End: current.End, Text: part})
 			}
 			current.Text = strings.TrimSpace(string(runes[cut:]))
 			current.Start = entry.Start

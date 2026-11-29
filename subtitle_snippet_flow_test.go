@@ -50,7 +50,9 @@ func TestRenderJobRecordsSubtitleSnippetForDownload(t *testing.T) {
 		context.Background(),
 		filepath.Join(root, "transient"),
 		func(ctx context.Context, spec renderJobSpec, outputPartial string) (string, error) {
-			return (&Application{}).executeRenderSpec(ctx, spec, outputPartial)
+			app := &Application{}
+			app.config.Plex.Host = "http://plex.local:32400"
+			return app.executeRenderSpec(ctx, spec, outputPartial)
 		},
 		func(job *renderJob, output string) error {
 			clip, err := store.promote(job.spec, output)

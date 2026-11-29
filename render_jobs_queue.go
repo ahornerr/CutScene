@@ -282,29 +282,16 @@ func (m *renderJobManager) run(job *renderJob) {
 				ctx = context.WithValue(ctx, renderCallerAccessContextKey{}, access)
 			}
 		}
-		if err != nil {
-			cancel()
-			public := publicRenderFailure(err)
-			job.mu.Lock()
-			job.state = renderFailed
-			job.failure = &public
-			job.updatedAt = m.now()
-			job.mu.Unlock()
-			m.mu.Lock()
-			if m.ownerOutstanding[job.ownerUUID] > 0 {
-				m.ownerOutstanding[job.ownerUUID]--
+		if err == nil {
+			var subtitleSnippet string
+			subtitleSnippet, err = m.execute(ctx, job.spec, filepath.Join(job.dir, "output.partial"))
+			if err == nil && subtitleSnippet != "" {
+				// Record the excerpt under the job lock: the worker mutates the spec
+				// while status and download handlers may be reading it concurrently.
+				job.mu.Lock()
+				job.spec.SubtitleSnippet = subtitleSnippet
+				job.mu.Unlock()
 			}
-			m.mu.Unlock()
-			return
-		}
-		var subtitleSnippet string
-		subtitleSnippet, err = m.execute(ctx, job.spec, filepath.Join(job.dir, "output.partial"))
-		if err == nil && subtitleSnippet != "" {
-			// Record the excerpt under the job lock: the worker mutates the spec
-			// while status and download handlers may be reading it concurrently.
-			job.mu.Lock()
-			job.spec.SubtitleSnippet = subtitleSnippet
-			job.mu.Unlock()
 		}
 	}
 	defer m.clearCallerLease(job.id)
