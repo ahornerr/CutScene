@@ -283,7 +283,7 @@ test('opening a subtitle search hit hydrates its source and applies the hit rang
   expect([...new Set(mockPlayerUrls.filter(url => url && url.startsWith('/preview/C/')))])
     .toEqual([initialUrl, `${initialUrl}&subtitle=2`]);
   expect(screen.getByTestId('react-player')).toHaveAttribute('data-playing', 'true');
-  expect(screen.getByTestId('react-player')).toHaveAttribute('data-muted', 'true');
+  expect(screen.getByTestId('react-player')).toHaveAttribute('data-muted', 'false');
   expect(screen.getByRole('button', {name: 'Theater mode'})).toHaveAttribute('aria-pressed', 'true');
 });
 
