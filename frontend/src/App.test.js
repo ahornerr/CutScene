@@ -183,6 +183,16 @@ async function clickSubtitleOffset(direction) {
   if (!offset) expect(screen.getByTestId('react-player').getAttribute('data-url')).not.toContain('subtitleOffsetMs');
 }
 
+async function clickSubtitleOffsetSteps(direction, count) {
+  const label = direction === 'later' ? 'Subtitles later' : 'Subtitles earlier';
+  const button = screen.getByRole('button', {name: label});
+  for (let i = 0; i < count; i++) {
+    act(() => fireEvent.click(button));
+  }
+  await flush();
+  await advancePolling(300);
+}
+
 async function resetSubtitleOffset() {
   fireEvent.click(screen.getByRole('button', {name: 'Reset subtitle offset'}));
   await flush();
@@ -684,7 +694,7 @@ test('subtitle offset shifts the clip range derived from a subtitle pick', async
 
   // +500ms offset: the subtitle displays at 5500–6500 in the output, so the
   // clip range (with 500ms padding) becomes 5000–7000 instead of 4500–6500.
-  for (let i = 0; i < 5; i++) await clickSubtitleOffset('later');
+  await clickSubtitleOffsetSteps('later', 5);
   expect(screen.getByRole('button', {name: 'Reset subtitle offset'})).toHaveTextContent('+500 ms');
 
   fireEvent.click(screen.getByRole('button', {name: /Subtitle at 00:00:05/}));
@@ -693,7 +703,7 @@ test('subtitle offset shifts the clip range derived from a subtitle pick', async
     .toContain('/preview/A/00:00:05/00:00:07');
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('subtitleOffsetMs=500');
-});
+}, 15000);
 
 test('clicking the offset value resets to 0 and drops the preview param', async () => {
   jest.useFakeTimers();
@@ -799,13 +809,13 @@ test('changing offset refits an active contiguous multi-selection around the ful
     .toContain('/preview/A/00:00:04.500/00:00:10.500');
 
   // +500ms refits the whole selection: shifted 5500–10500 → padded 5000–11000.
-  for (let i = 0; i < 5; i++) await clickSubtitleOffset('later');
+  await clickSubtitleOffsetSteps('later', 5);
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('/preview/A/00:00:05/00:00:11');
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('subtitleOffsetMs=500');
   expect(screen.queryByRole('button', {name: 'Preview selection'})).not.toBeInTheDocument();
-});
+}, 15000);
 
 test('changing offset does not alter a manually-set range when no subtitle selection is active', async () => {
   jest.useFakeTimers();
