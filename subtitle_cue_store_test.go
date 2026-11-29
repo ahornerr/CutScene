@@ -75,8 +75,17 @@ func TestSubtitleCueStorePostgres(t *testing.T) {
 		return ContextWithUser(ContextWithAuthToken(ctx, "token"), User{Uuid: id})
 	}
 	m, media, part := cueTestSource()
+	if present, known := app1.subtitleCuesPresent(auth("one"), "rating", m, media, part, 0); !known || present {
+		t.Fatalf("missing cue presence: present=%v known=%v", present, known)
+	}
 	entries := []SubtitleEntry{{Start: 100, End: 200, Text: "hello"}}
 	app1.storeSubtitleCues(auth("one"), "rating", m, media, part, 0, entries)
+	if present, known := app1.subtitleCuesPresent(auth("one"), "rating", m, media, part, 0); !known || !present {
+		t.Fatalf("stored cue presence: present=%v known=%v", present, known)
+	}
+	if _, known := app1.subtitleCuesPresent(ctx, "rating", m, media, part, 0); known {
+		t.Fatal("unauthorized cue presence check reported a known result")
+	}
 	if got, ok := app2.readStoredSubtitleCues(auth("one"), "rating", m, media, part, 0); !ok || !reflect.DeepEqual(got, entries) {
 		t.Fatalf("roundtrip: %#v %v", got, ok)
 	}
@@ -86,6 +95,9 @@ func TestSubtitleCueStorePostgres(t *testing.T) {
 		}
 	}
 	part.Stream[0].Key = "/changed"
+	if present, known := app1.subtitleCuesPresent(auth("one"), "rating", m, media, part, 0); !known || present {
+		t.Fatalf("revision mismatch presence: present=%v known=%v", present, known)
+	}
 	if _, ok := app2.readStoredSubtitleCues(auth("one"), "rating", m, media, part, 0); ok {
 		t.Fatal("revision mismatch hit")
 	}
