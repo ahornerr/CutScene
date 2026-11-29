@@ -140,3 +140,14 @@ test('uses current job status after an indexing conflict', async () => {
   expect(await screen.findByText('Indexing: Existing job')).toBeInTheDocument()
   expect(global.fetch).toHaveBeenCalledWith('/subtitle-search/index-jobs/current', expect.any(Object))
 })
+
+test('shows interrupted guidance instead of complete for interrupted index jobs', async () => {
+  global.fetch = jest.fn().mockResolvedValue({
+    ok: true, status: 200,
+    json: () => Promise.resolve({id: 'interrupted-1', state: 'interrupted', progress: {discovered: 10, processed: 4, indexed: 4}}),
+  })
+  render(<SemanticSubtitleSearch/>)
+  expect(await screen.findByText(/Indexing was interrupted/)).toBeInTheDocument()
+  expect(screen.queryByText('Library indexing is complete.')).not.toBeInTheDocument()
+})
+

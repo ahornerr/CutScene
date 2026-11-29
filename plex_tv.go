@@ -16,6 +16,9 @@ import (
 
 var plexTVHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
 type PlexTV struct {
@@ -50,10 +53,13 @@ type Users struct {
 }
 
 func (u Users) HasUser(userId string, machineId string) bool {
+	if userId == "" || machineId == "" {
+		return false
+	}
 	for _, user := range u.User {
 		if user.ID == userId {
 			for _, server := range user.Server {
-				if server.MachineIdentifier == machineId {
+				if server.MachineIdentifier == machineId && server.Pending != "1" {
 					return true
 				}
 			}

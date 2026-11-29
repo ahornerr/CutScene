@@ -115,14 +115,28 @@ export default function SemanticSubtitleSearch({onOpenResult, onAuthRequired}) {
 
   useEffect(() => {
     const controller = new AbortController()
+    indexControllerRef.current = controller
     restoreCurrentIndexJob(controller)
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      if (indexPollRef.current) {
+        clearTimeout(indexPollRef.current)
+        indexPollRef.current = null
+      }
+      if (indexControllerRef.current === controller) {
+        indexControllerRef.current = null
+      }
+    }
   // Current status is intentionally restored once per page visit.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const startIndexing = async () => {
     setIndexConfirmOpen(false)
+    if (indexPollRef.current) {
+      clearTimeout(indexPollRef.current)
+      indexPollRef.current = null
+    }
     indexControllerRef.current?.abort()
     const controller = new AbortController()
     indexControllerRef.current = controller
@@ -198,7 +212,7 @@ export default function SemanticSubtitleSearch({onOpenResult, onAuthRequired}) {
   const loading = Boolean(submittedQuery && results === null && !error)
   const indexState = String(indexJob?.state || indexJob?.status || '').toLowerCase()
   const indexActive = Boolean(indexJob && !isTerminalIndexJob(indexJob))
-  const indexFailed = ['failed', 'error', 'cancelled'].includes(indexState)
+  const indexFailed = ['failed', 'error', 'cancelled', 'interrupted'].includes(indexState)
   const discovered = jobCount(indexJob, ['discovered', 'total', 'tracksDiscovered', 'tracks_discovered', 'sourcesDiscovered', 'sources_discovered', 'itemsDiscovered', 'items_discovered'])
   const processed = jobCount(indexJob, ['processed', 'scanned', 'tracksProcessed', 'tracks_processed', 'processedSources', 'processed_sources', 'processedItems', 'processed_items'])
   const indexedChunks = jobCount(indexJob, ['indexedChunks', 'indexed_chunks'])

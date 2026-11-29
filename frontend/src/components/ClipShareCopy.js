@@ -9,15 +9,21 @@ import {copyToClipboard} from "./clips";
 export function CopyShareLinkButton({shareUrl, size = 'medium', label = 'Copy share link'}) {
   const [state, setState] = useState('idle') // 'idle' | 'copying' | 'copied' | 'error'
   const resetTimerRef = useRef(null)
+  const mountedRef = useRef(true)
 
-  useEffect(() => () => {
-    if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+    }
   }, [])
 
   const handleCopy = useCallback(async () => {
     if (!shareUrl) return
     setState('copying')
     const ok = await copyToClipboard(shareUrl)
+    if (!mountedRef.current) return
     setState(ok ? 'copied' : 'error')
     if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
     resetTimerRef.current = setTimeout(() => setState('idle'), 2500)

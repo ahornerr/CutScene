@@ -31,9 +31,11 @@ export default function ClipDetail({clipId, onBack, onDeleted}) {
 
   const abortRef = useRef(null)
   const mountedRef = useRef(true)
+  const activeClipIdRef = useRef(clipId)
 
   useEffect(() => {
     mountedRef.current = true
+    activeClipIdRef.current = clipId
     if (abortRef.current) abortRef.current.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -41,6 +43,10 @@ export default function ClipDetail({clipId, onBack, onDeleted}) {
     setError(null)
     setNeedsAuth(false)
     setVideoError(false)
+    setVideoRetryKey(0)
+    setDeleteOpen(false)
+    setDeleting(false)
+    setDeleteError(null)
     fetchClip(clipId, {signal: controller.signal})
       .then(data => {
         if (!mountedRef.current || controller.signal.aborted) return
@@ -59,20 +65,21 @@ export default function ClipDetail({clipId, onBack, onDeleted}) {
 
   const confirmDelete = useCallback(async () => {
     if (!clip) return
+    const targetClipId = clip.id
     setDeleting(true)
     setDeleteError(null)
     try {
-      await deleteClip(clip.id)
-      if (!mountedRef.current) return
+      await deleteClip(targetClipId)
+      if (!mountedRef.current || activeClipIdRef.current !== targetClipId) return
       setDeleteOpen(false)
       setDeleting(false)
-      onDeleted?.(clip.id)
+      onDeleted?.(targetClipId)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || activeClipIdRef.current !== targetClipId) return
       setDeleting(false)
       if (err?.code === 'not_found') {
         setDeleteOpen(false)
-        onDeleted?.(clip.id)
+        onDeleted?.(targetClipId)
         return
       }
       // Auth and network errors both stay in the dialog; the dialog itself

@@ -60,7 +60,16 @@ export default function TrimScrubber({
   }
   const commitRange = (_, next) => {
     const [s, e] = next
-    if (e - s >= MIN_GAP_MS) onRangeChange(s, e)
+    if (e - s >= MIN_GAP_MS) {
+      onRangeChange(s, e)
+      return
+    }
+    const [draftStart, draftEnd] = sliderValue
+    if (draftEnd - draftStart >= MIN_GAP_MS && (draftStart !== startPosition || draftEnd !== endPosition)) {
+      onRangeChange(draftStart, draftEnd)
+    } else {
+      setSliderValue([startPosition, endPosition])
+    }
   }
   const chooseZoom = (nextZoom) => {
     setZoomMs(nextZoom)

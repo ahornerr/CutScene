@@ -345,8 +345,10 @@ function App() {
     let s = Math.max(0, Math.min(start, duration))
     let e = Math.max(0, Math.min(end, duration))
     if (e - s < MIN_GAP_MS) {
-      if (e >= duration) s = Math.max(0, duration - MIN_GAP_MS)
-      else e = s + MIN_GAP_MS
+      e = Math.min(duration, s + MIN_GAP_MS)
+      if (e - s < MIN_GAP_MS) {
+        s = Math.max(0, e - MIN_GAP_MS)
+      }
     }
     return [s, e]
   }, [])
@@ -509,9 +511,12 @@ function App() {
 
     if (selectedSession) {
       const pending = pendingSubtitleRangeRef.current
+      const baseOffset = selectedSession.viewOffset != null && Number.isFinite(Number(selectedSession.viewOffset))
+        ? Number(selectedSession.viewOffset)
+        : 0
       const initialRange = pending && sessionMatchesWorkspace(selectedSession, pending.workspace)
         ? [pending.startMs, pending.endMs]
-        : [selectedSession.viewOffset, selectedSession.viewOffset + 60000]
+        : [baseOffset, baseOffset + 60000]
       const [initStart, initEnd] = clampToBounds(selectedSession, ...initialRange)
       const mediaId = selectedSession.Media[0].Part[0].id
       setPlayerError(false)
@@ -648,8 +653,13 @@ function App() {
       : selectedSubtitle
     setStartPosition(start)
     setEndPosition(end)
-    setPlayerPosition(start, end, effectiveSubtitle >= 0 ? effectiveSubtitle : -1)
+    const nextSubtitle = effectiveSubtitle >= 0 ? effectiveSubtitle : -1
+    if (nextSubtitle !== selectedSubtitle) {
+      setSelectedSubtitle(nextSubtitle)
+    }
+    setPlayerPosition(start, end, nextSubtitle)
     setPreviewStale(false)
+    setControlsChangedSinceJob(true)
     setTrimFlashKey(key => key + 1)
     setAutoPlayFromSearch(true)
   }, [clampToBounds, selectedSession, selectedSubtitle, setPlayerPosition, subtitleStreams, streamsLoading, view])
@@ -700,10 +710,10 @@ function App() {
   }, [subtitleAnchor, subtitleSelectionEnd])
 
   useEffect(() => {
-    if (subtitleAnchor < 0 || !subtitleListRef.current) return
+    if (subtitleAnchor < 0 || deferredSubtitleSearch.trim() || !subtitleListRef.current) return
     const el = subtitleListRef.current.querySelector(`[data-idx="${subtitleAnchor}"]`)
     if (el) el.scrollIntoView({block: 'center'})
-  }, [subtitleAnchor])
+  }, [subtitleAnchor, deferredSubtitleSearch])
 
   // ---------------------------------------------------------------- explicit preview apply
   const applyPreview = useCallback(() => {
@@ -726,7 +736,6 @@ function App() {
   // manually-set range in that case.
   const refitSelectionRange = useCallback((offset) => {
     if (subtitleAnchor < 0) return null
-    const duration = selectedSession?.duration ?? Infinity
     const end = subtitleSelectionEnd >= 0 ? subtitleSelectionEnd : subtitleAnchor
     const from = Math.min(subtitleAnchor, end)
     const to = Math.max(subtitleAnchor, end)
@@ -735,10 +744,8 @@ function App() {
     if (!firstEntry || !lastEntry) return null
     const shiftedStart = firstEntry.start + offset
     const shiftedEnd = lastEntry.end + offset
-    const newStart = Math.max(0, Math.min(shiftedStart - 500, duration))
-    const newEnd = Math.max(0, Math.min(shiftedEnd + 500, duration))
-    return [newStart, newEnd]
-  }, [subtitleAnchor, subtitleSelectionEnd, subtitleEntries, selectedSession])
+    return clampToBounds(selectedSession, shiftedStart - 500, shiftedEnd + 500)
+  }, [subtitleAnchor, subtitleSelectionEnd, subtitleEntries, selectedSession, clampToBounds])
 
   // ---------------------------------------------------------------- subtitle offset auto-preview
   // Changing the subtitle offset is a discrete, intentional action. When a
@@ -809,15 +816,13 @@ function App() {
   // range: a positive offset makes the subtitle appear later in the output, so
   // the clip should cover the shifted window (with the usual 500ms padding).
   const handleSubtitlePick = useCallback((fullIdx, shiftKey) => {
-    const duration = selectedSession?.duration ?? Infinity
     const offset = subtitleOffsetMs
     if (subtitleSearch.trim()) {
       const entry = subtitleEntries[fullIdx]
       if (!entry) return
       const shiftedStart = entry.start + offset
       const shiftedEnd = entry.end + offset
-      const newStart = Math.max(0, Math.min(shiftedStart - 500, duration))
-      const newEnd = Math.max(0, Math.min(shiftedEnd + 500, duration))
+      const [newStart, newEnd] = clampToBounds(selectedSession, shiftedStart - 500, shiftedEnd + 500)
       setSubtitleAnchor(fullIdx)
       setSubtitleSelectionEnd(fullIdx)
       setStartPosition(newStart)
@@ -845,15 +850,14 @@ function App() {
     if (!firstEntry || !lastEntry) return
     const shiftedStart = firstEntry.start + offset
     const shiftedEnd = lastEntry.end + offset
-    const newStart = Math.max(0, Math.min(shiftedStart - 500, duration))
-    const newEnd = Math.max(0, Math.min(shiftedEnd + 500, duration))
+    const [newStart, newEnd] = clampToBounds(selectedSession, shiftedStart - 500, shiftedEnd + 500)
     setStartPosition(newStart)
     setEndPosition(newEnd)
     setPreviewStale(false)
     setPlayerPosition(newStart, newEnd)
     flashTrim()
     setControlsChangedSinceJob(true)
-  }, [subtitleSearch, subtitleAnchor, subtitleEntries, setPlayerPosition, flashTrim, selectedSession, subtitleOffsetMs])
+  }, [subtitleSearch, subtitleAnchor, subtitleEntries, setPlayerPosition, flashTrim, selectedSession, subtitleOffsetMs, clampToBounds])
 
   // ---------------------------------------------------------------- render-job create
   const createRenderJob = useCallback((retrySpec = null) => {
@@ -894,12 +898,14 @@ function App() {
         if (r.status === 429 || r.status === 503) {
           const retryAfter = parseInt(r.headers.get('Retry-After') || '5', 10)
           const e = new Error('The render queue is busy. Try again in a moment.')
+          e.code = 'request_error'
           e.retryable = true
           e.retryAfter = retryAfter
           throw e
         }
-        return r.json().then(body => {
+        return r.json().catch(() => null).then(body => {
           const e = new Error(body?.error?.message || 'Could not start rendering.')
+          e.code = body?.error?.code || (r.status >= 400 && r.status < 500 ? 'validation_error' : 'request_error')
           e.retryable = body?.error?.retryable || false
           throw e
         })
@@ -923,7 +929,7 @@ function App() {
         if (controller.signal.aborted || isAbortError(err)) return
         setRenderState({
           status: JOB_STATES.FAILED,
-          error: {code: 'request_error', message: err?.message || 'Could not start rendering.', retryable: err?.retryable || false},
+          error: {code: err?.code || 'request_error', message: err?.message || 'Could not start rendering.', retryable: err?.retryable || false},
           downloadUrl: null, expiresAt: null, retryAfter: err?.retryAfter || null, clipId: null, shareUrl: null,
         })
       })
@@ -938,7 +944,7 @@ function App() {
         fetch(`/render-jobs/${id}`, {signal: controller.signal})
           .then(r => {
             if (r.status === 404) throw new Error('__gone__')
-            if (r.status === 410) return r.json().then(body => ({...body, status: JOB_STATES.EXPIRED}))
+            if (r.status === 410) return r.json().catch(() => ({})).then(body => ({...(body || {}), status: JOB_STATES.EXPIRED}))
             if (r.status === 401) throw new Error('__auth__')
             if (r.status === 503) {
               const retryAfter = parseInt(r.headers.get('Retry-After') || '5', 10)
@@ -947,7 +953,7 @@ function App() {
               throw e
             }
             if (!r.ok) {
-              return r.json().then(body => {
+              return r.json().catch(() => null).then(body => {
                 const e = new Error(body?.error?.message || 'Could not check render status.')
                 throw e
               })
@@ -1038,12 +1044,13 @@ function App() {
       return
     }
     // Re-check the same job status. If the job still exists, resume polling.
+    stopPolling()
     const controller = new AbortController()
     pollControllerRef.current = controller
     networkRetryCountRef.current = 0
     setRenderState(prev => ({...prev, status: prev.status === JOB_STATES.FAILED ? JOB_STATES.QUEUED : prev.status, error: null, retryAfter: null}))
     pollForJobRef.current(id, controller)
-  }, [createRenderJob, jobSpec])
+  }, [createRenderJob, jobSpec, stopPolling])
 
   // ---------------------------------------------------------------- render-job download (revalidate before download)
   const handleDownloadJob = useCallback(() => {
@@ -1105,6 +1112,7 @@ function App() {
     // Blocked during active jobs — all session-change affordances are
     // disabled so a successful download cannot disappear.
     if (jobIsActive) return
+    pendingSubtitleRangeRef.current = null
     cancelScheduledPreviewEdit()
     sessionAbortControllerRef.current?.abort()
     sessionGenerationRef.current += 1
@@ -1141,12 +1149,19 @@ function App() {
   }, [jobIsActive, navigateTo, stopPolling, stopSessionRefresh, cancelScheduledPreviewEdit])
 
   const handleSelectSession = useCallback((session) => {
-    cancelScheduledPreviewEdit()
     const workspaceView = workspaceViewForSession(session)
     if (!workspaceView) {
       console.warn('Rejected active session without a canonical workspace identity:', session)
       return
     }
+    if (jobIsActive) {
+      if (selectedSession && sessionMatchesWorkspace(selectedSession, workspaceView)) {
+        navigateTo(workspaceView)
+      }
+      return
+    }
+    pendingSubtitleRangeRef.current = null
+    cancelScheduledPreviewEdit()
     stopSessionRefresh()
     setSelectedSubtitle(-1)
     setSubtitleEntries([])
@@ -1154,7 +1169,7 @@ function App() {
     setSubtitlesError(null)
     setSelectedSession(session)
     navigateTo(workspaceView)
-  }, [navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
+  }, [jobIsActive, selectedSession, navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
 
 // Library result selection — normalize the backend LibrarySearchResult into
 // the session-shaped object the workspace expects, then route through the
@@ -1164,21 +1179,29 @@ function App() {
 // mediaId, or partId) are rejected before workspace entry so the user never
 // lands in a broken workspace that can't fetch streams or render.
 const handleSelectLibraryResult = useCallback((result) => {
-  cancelScheduledPreviewEdit()
   const validationError = validateLibraryResult(result)
   if (validationError) {
     console.warn('Rejected malformed library result:', validationError, result)
     return
   }
-  stopSessionRefresh()
   const session = libraryResultToSession(result)
+  const workspaceView = workspaceViewForSession(session)
+  if (jobIsActive) {
+    if (selectedSession && workspaceView && sessionMatchesWorkspace(selectedSession, workspaceView)) {
+      navigateTo(workspaceView)
+    }
+    return
+  }
+  pendingSubtitleRangeRef.current = null
+  cancelScheduledPreviewEdit()
+  stopSessionRefresh()
   setSelectedSubtitle(-1)
   setSubtitleEntries([])
   setSubtitlesLoading(false)
   setSubtitlesError(null)
   setSelectedSession(session)
-  navigateTo(workspaceViewForSession(session))
-}, [navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
+  navigateTo(workspaceView)
+}, [jobIsActive, selectedSession, navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
 
 // Stable auth-required handler for the library search panel. setNeedsAuth is
 // stable (useState setter), so this callback keeps a stable identity across
@@ -1227,6 +1250,7 @@ const handleLibraryAuthRequired = useCallback(() => setNeedsAuth(true), [])
 
     const failToHome = (error) => {
       if (!current || controller.signal.aborted || isAbortError(error)) return
+      pendingSubtitleRangeRef.current = null
       if (error?.code === 'auth') {
         setNeedsAuth(true)
         stopSessionRefresh()

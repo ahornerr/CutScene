@@ -185,9 +185,19 @@ func (m *subtitleIndexJobManager) loadOrCreatePersistedJob(owner string) (*subti
 		job.sourceValidationSkips = 0
 		job.currentTitle, job.err = "", ""
 		job.finishedAt = nil
-		if _, err := m.app.subtitleSearch.pool.Exec(context.Background(), `INSERT INTO subtitle_index_jobs (id, owner_uuid, state, started_at, updated_at) VALUES ($1,$2,$3,$4,$5)`, job.id, owner, job.state, job.startedAt, job.updatedAt); err != nil {
+		insertCtx, cancelInsert := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := m.app.subtitleSearch.pool.Exec(insertCtx, `INSERT INTO subtitle_index_jobs (id, owner_uuid, state, started_at, updated_at) VALUES ($1,$2,$3,$4,$5)`, job.id, owner, job.state, job.startedAt, job.updatedAt)
+		cancelInsert()
+		if err != nil {
 			return nil, errors.New("could not create subtitle index job")
 		}
+	} else {
+		// Resuming an interrupted job rescans from offset 0 (unchanged tracks are
+		// skipped via fingerprints), so reset per-run counters and stale error text.
+		job.discovered, job.processed, job.indexed, job.skipped, job.failed = 0, 0, 0, 0, 0
+		job.unchangedTracks, job.unsupportedTracks, job.emptyTracks, job.failedTracks = 0, 0, 0, 0
+		job.sourceValidationSkips = 0
+		job.currentTitle, job.err = "", ""
 	}
 	job.state = "queued"
 	job.finishedAt = nil
@@ -206,25 +216,32 @@ func (m *subtitleIndexJobManager) recoverPersistedJobs() error {
 		return errors.New("could not recover subtitle index jobs")
 	}
 	if m.app.sharedCorpus && strings.TrimSpace(m.app.machineIdentifier) != "" {
-		_, _ = m.app.subtitleSearch.pool.Exec(ctx, `UPDATE subtitle_shared_sections SET state=CASE WHEN ready THEN 'ready' ELSE 'failed' END, scan_id=COALESCE(ready_scan_id, scan_id) WHERE machine_identifier=$1 AND state='building'`, m.app.machineIdentifier)
+		if _, err := m.app.subtitleSearch.pool.Exec(ctx, `UPDATE subtitle_shared_sections SET state=CASE WHEN ready THEN 'ready' ELSE 'failed' END, scan_id=COALESCE(ready_scan_id, scan_id) WHERE machine_identifier=$1 AND (state='building' OR (ready AND ready_scan_id IS NOT NULL AND scan_id IS DISTINCT FROM ready_scan_id))`, m.app.machineIdentifier); err != nil {
+			return errors.New("could not recover shared subtitle sections")
+		}
 	}
 	return nil
 }
 
 func (m *subtitleIndexJobManager) get(id, owner string) (*subtitleIndexJob, bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	job, ok := m.jobs[id]
 	if ok && job.owner == owner {
+		m.mu.Unlock()
 		return job, true
 	}
 	if m.app.subtitleSearch == nil {
+		m.mu.Unlock()
 		return nil, false
 	}
+	m.mu.Unlock()
+
+	queryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var persisted subtitleIndexJob
 	var current, safeError sql.NullString
 	var finished sql.NullTime
-	err := m.app.subtitleSearch.pool.QueryRow(context.Background(), `SELECT id::text, state, discovered, processed, indexed_chunks, skipped, failed, unchanged_tracks, unsupported_tracks, empty_tracks, failed_tracks, current_title, started_at, updated_at, finished_at, error FROM subtitle_index_jobs WHERE id=$1 AND owner_uuid=$2`, id, owner).Scan(&persisted.id, &persisted.state, &persisted.discovered, &persisted.processed, &persisted.indexed, &persisted.skipped, &persisted.failed, &persisted.unchangedTracks, &persisted.unsupportedTracks, &persisted.emptyTracks, &persisted.failedTracks, &current, &persisted.startedAt, &persisted.updatedAt, &finished, &safeError)
+	err := m.app.subtitleSearch.pool.QueryRow(queryCtx, `SELECT id::text, state, discovered, processed, indexed_chunks, skipped, failed, unchanged_tracks, unsupported_tracks, empty_tracks, failed_tracks, current_title, started_at, updated_at, finished_at, error FROM subtitle_index_jobs WHERE id=$1 AND owner_uuid=$2`, id, owner).Scan(&persisted.id, &persisted.state, &persisted.discovered, &persisted.processed, &persisted.indexed, &persisted.skipped, &persisted.failed, &persisted.unchangedTracks, &persisted.unsupportedTracks, &persisted.emptyTracks, &persisted.failedTracks, &current, &persisted.startedAt, &persisted.updatedAt, &finished, &safeError)
 	if err != nil {
 		return nil, false
 	}
@@ -238,20 +255,25 @@ func (m *subtitleIndexJobManager) get(id, owner string) (*subtitleIndexJob, bool
 	if safeError.Valid {
 		persisted.err = safeError.String
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing, exists := m.jobs[id]; exists && existing.owner == owner {
+		return existing, true
+	}
 	m.jobs[id] = &persisted
 	return &persisted, true
 }
 
 func (m *subtitleIndexJobManager) current(owner string) (*subtitleIndexJob, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.app.subtitleSearch == nil {
 		return nil, false, nil
 	}
+	queryCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var job subtitleIndexJob
 	var current, safeError sql.NullString
 	var finished sql.NullTime
-	err := m.app.subtitleSearch.pool.QueryRow(context.Background(), `SELECT id::text, state, discovered, processed, indexed_chunks, skipped, failed, unchanged_tracks, unsupported_tracks, empty_tracks, failed_tracks, current_title, started_at, updated_at, finished_at, error FROM subtitle_index_jobs WHERE owner_uuid=$1 ORDER BY CASE WHEN state IN ('queued','running') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`, owner).Scan(&job.id, &job.state, &job.discovered, &job.processed, &job.indexed, &job.skipped, &job.failed, &job.unchangedTracks, &job.unsupportedTracks, &job.emptyTracks, &job.failedTracks, &current, &job.startedAt, &job.updatedAt, &finished, &safeError)
+	err := m.app.subtitleSearch.pool.QueryRow(queryCtx, `SELECT id::text, state, discovered, processed, indexed_chunks, skipped, failed, unchanged_tracks, unsupported_tracks, empty_tracks, failed_tracks, current_title, started_at, updated_at, finished_at, error FROM subtitle_index_jobs WHERE owner_uuid=$1 ORDER BY CASE WHEN state IN ('queued','running') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`, owner).Scan(&job.id, &job.state, &job.discovered, &job.processed, &job.indexed, &job.skipped, &job.failed, &job.unchangedTracks, &job.unsupportedTracks, &job.emptyTracks, &job.failedTracks, &current, &job.startedAt, &job.updatedAt, &finished, &safeError)
 	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil
 	}
@@ -268,6 +290,8 @@ func (m *subtitleIndexJobManager) current(owner string) (*subtitleIndexJob, bool
 	if safeError.Valid {
 		job.err = safeError.String
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if active, ok := m.jobs[job.id]; ok {
 		return active, true, nil
 	}
@@ -320,6 +344,13 @@ func (m *subtitleIndexJobManager) run(parent context.Context, job *subtitleIndex
 				}
 				return indexErr
 			}
+			// Systemic failures (embedding service or database errors) are NOT
+			// wrapped with errSubtitleIndexItem. Propagate them so the active
+			// shared scan is aborted instead of promoting an incomplete scan
+			// and wiping ready_scan_id.
+			if !errors.Is(indexErr, errSubtitleIndexItem) {
+				return indexErr
+			}
 			job.recordSourceFailure(source, indexErr, result.FailedTracks)
 			job.recordIndexResult(result)
 			job.mu.Lock()
@@ -345,15 +376,30 @@ func (m *subtitleIndexJobManager) run(parent context.Context, job *subtitleIndex
 		return nil
 	})
 	if err != nil {
-		log.Printf("subtitle index-all discovery failed owner=%s: %s", job.owner, redactedDiagnostic(err))
+		log.Printf("subtitle index-all failed owner=%s: %s", job.owner, redactedDiagnostic(err))
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			m.finish(job, "cancelled", "indexing cancelled")
 		} else {
-			m.finish(job, "failed", "could not discover Plex libraries")
+			m.finish(job, "failed", safeSubtitleIndexJobFailure(err))
 		}
 		return
 	}
 	m.finish(job, "succeeded", "")
+}
+
+func safeSubtitleIndexJobFailure(err error) string {
+	if err == nil {
+		return "subtitle indexing failed"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "embedding"):
+		return "embedding service unavailable during indexing"
+	case strings.Contains(msg, "subtitle index") || strings.Contains(msg, "shared subtitle"):
+		return "subtitle index storage failed during indexing"
+	default:
+		return "could not complete Plex library indexing"
+	}
 }
 
 func (m *subtitleIndexJobManager) finish(job *subtitleIndexJob, state, safeError string) {
@@ -363,7 +409,7 @@ func (m *subtitleIndexJobManager) finish(job *subtitleIndexJob, state, safeError
 	job.finishedAt = &now
 	job.updatedAt = now
 	job.currentTitle = ""
-	if safeError != "" {
+	if safeError != "" || state == "succeeded" {
 		job.err = safeError
 	}
 	job.mu.Unlock()
@@ -391,8 +437,31 @@ func (m *subtitleIndexJobManager) persistJob(job *subtitleIndexJob) error {
 	job.persistMu.Lock()
 	defer job.persistMu.Unlock()
 	job.mu.RLock()
-	defer job.mu.RUnlock()
-	_, err := m.app.subtitleSearch.pool.Exec(context.Background(), `UPDATE subtitle_index_jobs SET state=$2, discovered=$3, processed=$4, indexed_chunks=$5, skipped=$6, failed=$7, unchanged_tracks=$8, unsupported_tracks=$9, empty_tracks=$10, failed_tracks=$11, current_title=$12, started_at=$13, updated_at=$14, finished_at=$15, error=$16 WHERE id=$1`, job.id, job.state, job.discovered, job.processed, job.indexed, job.skipped, job.failed, job.unchangedTracks, job.unsupportedTracks, job.emptyTracks, job.failedTracks, nullableString(job.currentTitle), job.startedAt, job.updatedAt, job.finishedAt, nullableString(job.err))
+	id := job.id
+	state := job.state
+	discovered := job.discovered
+	processed := job.processed
+	indexed := job.indexed
+	skipped := job.skipped
+	failed := job.failed
+	unchangedTracks := job.unchangedTracks
+	unsupportedTracks := job.unsupportedTracks
+	emptyTracks := job.emptyTracks
+	failedTracks := job.failedTracks
+	currentTitle := job.currentTitle
+	startedAt := job.startedAt
+	updatedAt := job.updatedAt
+	var finishedAt *time.Time
+	if job.finishedAt != nil {
+		ts := *job.finishedAt
+		finishedAt = &ts
+	}
+	errMsg := job.err
+	job.mu.RUnlock()
+
+	execCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := m.app.subtitleSearch.pool.Exec(execCtx, `UPDATE subtitle_index_jobs SET state=$2, discovered=$3, processed=$4, indexed_chunks=$5, skipped=$6, failed=$7, unchanged_tracks=$8, unsupported_tracks=$9, empty_tracks=$10, failed_tracks=$11, current_title=$12, started_at=$13, updated_at=$14, finished_at=$15, error=$16 WHERE id=$1`, id, state, discovered, processed, indexed, skipped, failed, unchangedTracks, unsupportedTracks, emptyTracks, failedTracks, nullableString(currentTitle), startedAt, updatedAt, finishedAt, nullableString(errMsg))
 	return err
 }
 

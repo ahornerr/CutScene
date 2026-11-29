@@ -26,7 +26,8 @@ const sharedSemanticQuery = `WITH nearest AS MATERIALIZED (
  ORDER BY embedding <=> $1 LIMIT $4
 )
 SELECT c.machine_identifier, c.section_uuid, c.section_key, c.scan_id, s.section_type,
-       c.rating_key, c.media_id, c.part_id, c.subtitle_index, c.start_ms, c.end_ms, 1-c.distance AS score
+       c.rating_key, c.media_id, c.part_id, c.subtitle_index, c.start_ms, c.end_ms, 1-c.distance AS score,
+       (SELECT COUNT(*) FROM nearest) AS nearest_count
 FROM nearest c JOIN subtitle_shared_sections s ON s.machine_identifier=c.machine_identifier
  AND s.section_uuid=c.section_uuid AND s.state<>'failed'
  AND (c.scan_id=s.scan_id OR (s.ready_scan_id IS NOT NULL AND c.scan_id=s.ready_scan_id
@@ -38,6 +39,32 @@ WHERE EXISTS (SELECT 1 FROM subtitle_shared_sources v WHERE v.machine_identifier
  AND v.media_id=c.media_id AND v.part_id=c.part_id AND v.subtitle_index=c.subtitle_index AND v.chunk_count > 0)
 ORDER BY c.distance LIMIT $5`
 
+func configureHNSWSearch(ctx context.Context, tx pgx.Tx) error {
+	var version string
+	if err := tx.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname='vector'`).Scan(&version); err != nil {
+		return err
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		return fmt.Errorf("invalid pgvector version: %w", err)
+	}
+	// iterative_scan was introduced in pgvector 0.8. Do not probe unknown
+	// custom GUCs: PostgreSQL accepts placeholders for unsupported settings.
+	iterative := major > 0 || minor >= 8
+	if iterative {
+		if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'strict_order'`); err != nil {
+			return err
+		}
+	}
+	efSearch := "1000"
+	if iterative {
+		// Iteration can expand the pool without paying for 1000 neighbors up front.
+		efSearch = "200"
+	}
+	_, err := tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, efSearch)
+	return err
+}
+
 // Bounded retries compensate for stale/replaced sources without an exact-scan
 // fallback. Approximate search can still return fewer results, especially when
 // the selected machine/sections are a small fraction of the global index.
@@ -47,28 +74,7 @@ func retrieveSharedSemanticCandidates(ctx context.Context, pool *pgxpool.Pool, v
 		return nil, err
 	}
 	defer tx.Rollback(context.Background())
-	var version string
-	if err = tx.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname='vector'`).Scan(&version); err != nil {
-		return nil, err
-	}
-	var major, minor int
-	if _, err = fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
-		return nil, fmt.Errorf("invalid pgvector version: %w", err)
-	}
-	// iterative_scan was introduced in pgvector 0.8. Do not probe unknown
-	// custom GUCs: PostgreSQL accepts placeholders for unsupported settings.
-	iterative := major > 0 || minor >= 8
-	if iterative {
-		if _, err = tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'strict_order'`); err != nil {
-			return nil, err
-		}
-	}
-	efSearch := "1000"
-	if iterative {
-		// Iteration can expand the pool without paying for 1000 neighbors up front.
-		efSearch = "100"
-	}
-	if _, err = tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, efSearch); err != nil {
+	if err = configureHNSWSearch(ctx, tx); err != nil {
 		return nil, err
 	}
 	var result []sharedSubtitleCandidate
@@ -78,12 +84,17 @@ func retrieveSharedSemanticCandidates(ctx context.Context, pool *pgxpool.Pool, v
 			return nil, queryErr
 		}
 		result = nil
+		nearestCount := -1
 		for rows.Next() {
-			candidate, scanErr := scanSharedSubtitleCandidate(rows.Scan)
+			var count int
+			candidate, scanErr := scanSharedSubtitleCandidate(func(dest ...any) error {
+				return rows.Scan(append(dest, &count)...)
+			})
 			if scanErr != nil {
 				rows.Close()
 				return nil, scanErr
 			}
+			nearestCount = count
 			candidate.Tier, candidate.Rank = 2, len(result)
 			result = append(result, candidate)
 		}
@@ -92,9 +103,42 @@ func retrieveSharedSemanticCandidates(ctx context.Context, pool *pgxpool.Pool, v
 		if err != nil {
 			return nil, err
 		}
-		if len(result) >= maxSharedSubtitleCandidates || limit >= 3200 {
+		if len(result) >= maxSharedSubtitleCandidates || (nearestCount >= 0 && nearestCount < limit) || limit >= 3200 {
 			break
 		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func retrievePrivateSemanticCandidates(ctx context.Context, pool *pgxpool.Pool, vector pgvector.Vector, owner string) ([]subtitleSearchCandidate, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.Background())
+	if err = configureHNSWSearch(ctx, tx); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `SELECT rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, 1-(embedding <=> $1) AS score FROM subtitle_chunks WHERE owner_uuid=$2 ORDER BY embedding <=> $1 LIMIT $3`, vector, owner, maxSubtitleSemanticCandidates)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]subtitleSearchCandidate, 0, maxSubtitleSemanticCandidates)
+	for rows.Next() {
+		hit, scanErr := scanSubtitleSearchHit(rows.Scan)
+		if scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		result = append(result, subtitleSearchCandidate{Hit: hit, Tier: 2, Rank: len(result)})
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return nil, err
@@ -572,9 +616,11 @@ func (a *Application) searchSubtitleIndex(ctx context.Context, query string) ([]
 		log.Printf("subtitle search embedding failed; attempting lexical fallback")
 	}
 	if embeddingErr == nil {
-		if err := load(`SELECT rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, 1-(embedding <=> $1) AS score FROM subtitle_chunks WHERE owner_uuid=$2 ORDER BY embedding <=> $1 LIMIT $3`, []any{pgvector.NewVector(embeddings[0]), owner, maxSubtitleSemanticCandidates}, 2); err != nil {
-			return nil, err
+		semantic, err := retrievePrivateSemanticCandidates(ctx, a.subtitleSearch.pool, pgvector.NewVector(embeddings[0]), owner)
+		if err != nil {
+			return nil, errors.New("could not search subtitle index")
 		}
+		candidates = append(candidates, semantic...)
 	}
 	merged := mergeSubtitleSearchCandidates(candidates)
 	result := diversifyHybridSubtitleSearchCandidates(merged, 50)
@@ -789,14 +835,27 @@ func (a *Application) callerSectionHasSource(ctx context.Context, resolver *Plex
 }
 
 func (a *Application) authorizeSharedSubtitleCandidatesBySection(ctx context.Context, resolver *PlexResourceResolver, candidates []sharedSubtitleCandidate, sectionTypes, sectionKeys map[string]string) ([]sharedSubtitleCandidate, error) {
+	const (
+		literalSourceAllowance = 3
+		remainderSourceQuota   = 3
+	)
 	checked := make(map[string]bool)
 	allowed := make(map[string]bool)
+	literalCounts := make(map[string]int)
+	remainderCounts := make(map[string]int)
 	result := make([]sharedSubtitleCandidate, 0, minInt(maxSharedSubtitleAuthorizedHits, len(candidates)))
 	for _, candidate := range candidates {
 		if candidate.MachineIdentifier != a.machineIdentifier || strings.TrimSpace(candidate.SectionUUID) == "" || strings.TrimSpace(candidate.ScanID) == "" || !validSharedSectionKey(candidate.SectionKey) || sectionTypes[candidate.SectionUUID] != candidate.SectionType || !validSharedSectionKey(sectionKeys[candidate.SectionUUID]) {
 			continue
 		}
 		key := sharedSubtitleSourceCoordinate(candidate)
+		if candidate.Tier == 0 {
+			if literalCounts[key] >= literalSourceAllowance {
+				continue
+			}
+		} else if remainderCounts[key] >= remainderSourceQuota {
+			continue
+		}
 		if !checked[key] {
 			if len(checked) >= maxSharedSubtitleSourceChecks {
 				continue
@@ -815,6 +874,11 @@ func (a *Application) authorizeSharedSubtitleCandidatesBySection(ctx context.Con
 			}
 		}
 		if allowed[key] {
+			if candidate.Tier == 0 {
+				literalCounts[key]++
+			} else {
+				remainderCounts[key]++
+			}
 			result = append(result, candidate)
 			if len(result) >= maxSharedSubtitleAuthorizedHits {
 				break

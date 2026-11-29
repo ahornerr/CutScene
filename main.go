@@ -121,5 +121,13 @@ func serveAPI(api *API) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	return runWithSignals(api.Start, api.Shutdown, signals)
+	shutdownCalled := false
+	err := runWithSignals(api.Start, func() error {
+		shutdownCalled = true
+		return api.Shutdown()
+	}, signals)
+	if !shutdownCalled && api != nil && api.app != nil {
+		_ = api.app.Close()
+	}
+	return err
 }

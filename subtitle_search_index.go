@@ -180,7 +180,7 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 			result.Skipped = append(result.Skipped, subtitleSearchSkipped{plan.PublicIndex, "unchanged subtitle track"})
 			result.UnchangedTracks++
 			if stream.Type == "text" && isEnglishSubtitleStream(stream) {
-				if present, known := a.subtitleCuesPresent(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex); known && !present {
+				if a.subtitleCueBackfillNeeded(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex) {
 					warmOnly[plan.PublicIndex] = true
 					if stream.External {
 						changedExternal = append(changedExternal, plan)
@@ -240,6 +240,7 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 		}
 		changed = append(changed, plan)
 	}
+	var firstItemErr error
 	for _, plan := range changedExternal {
 		var entries []SubtitleEntry
 		var downloadErr error
@@ -271,6 +272,9 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 			}
 			result.FailedTracks++
 			result.Skipped = append(result.Skipped, subtitleSearchSkipped{plan.PublicIndex, "subtitle download failed"})
+			if firstItemErr == nil {
+				firstItemErr = downloadErr
+			}
 			continue
 		}
 		if warmOnly[plan.PublicIndex] {
@@ -302,6 +306,9 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 		result.Indexed += len(chunks)
 	}
 	if len(changed) == 0 {
+		if firstItemErr != nil {
+			return result, subtitleItemFailure(firstItemErr)
+		}
 		return result, nil
 	}
 	missing := make([]subtitleTrackPlan, 0, len(changed))
@@ -317,7 +324,6 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 		}
 	}
 	entriesByEmbedded := cached
-	var firstItemErr error
 	if len(missing) > 0 {
 		mediaURL, releaseCapability, urlErr := a.subtitleIndexMediaURL(ctx, part)
 		if urlErr != nil {
@@ -636,7 +642,7 @@ func (a *Application) persistSubtitleChunks(ctx context.Context, owner string, s
 	batch := &pgx.Batch{}
 	for i, chunk := range chunks {
 		hash := sha256.Sum256([]byte(chunk.Text))
-		batch.Queue(`INSERT INTO subtitle_chunks (owner_uuid, rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, content_hash, embedding) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+		batch.Queue(`INSERT INTO subtitle_chunks (owner_uuid, rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, content_hash, embedding) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING`,
 			owner, source.RatingKey, source.MediaID, source.PartID, subtitleIndex, source.Title, nullableString(source.GrandparentTitle), nullableInt(source.SeasonNumber), nullableInt(source.EpisodeNumber), nullableInt(source.Year), chunk.Start, chunk.End, chunk.Text, hex.EncodeToString(hash[:]), pgvector.NewVector(embeddings[i]))
 	}
 	br := tx.SendBatch(ctx, batch)
@@ -707,7 +713,7 @@ func (a *Application) persistSharedSubtitleChunks(ctx context.Context, request s
 	batch := &pgx.Batch{}
 	for i, chunk := range chunks {
 		hash := sha256.Sum256([]byte(chunk.Text))
-		batch.Queue(`INSERT INTO subtitle_shared_chunks (machine_identifier, section_uuid, section_key, rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, content_hash, embedding, scan_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`, a.machineIdentifier, request.SectionUUID, request.SectionKey, source.RatingKey, source.MediaID, source.PartID, subtitleIndex, source.Title, nullableString(source.GrandparentTitle), nullableInt(source.SeasonNumber), nullableInt(source.EpisodeNumber), nullableInt(source.Year), chunk.Start, chunk.End, chunk.Text, hex.EncodeToString(hash[:]), pgvector.NewVector(embeddings[i]), request.ScanID)
+		batch.Queue(`INSERT INTO subtitle_shared_chunks (machine_identifier, section_uuid, section_key, rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, content_hash, embedding, scan_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT DO NOTHING`, a.machineIdentifier, request.SectionUUID, request.SectionKey, source.RatingKey, source.MediaID, source.PartID, subtitleIndex, source.Title, nullableString(source.GrandparentTitle), nullableInt(source.SeasonNumber), nullableInt(source.EpisodeNumber), nullableInt(source.Year), chunk.Start, chunk.End, chunk.Text, hex.EncodeToString(hash[:]), pgvector.NewVector(embeddings[i]), request.ScanID)
 	}
 	br := tx.SendBatch(ctx, batch)
 	defer br.Close()

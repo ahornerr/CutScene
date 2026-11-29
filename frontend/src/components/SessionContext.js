@@ -6,10 +6,19 @@ import {Box, Button, Typography} from "@mui/material";
 // disabled when a render job is active.
 function getVideoName(session) {
   if (session.type === "episode") {
-    return {
-      top: session.grandparentTitle,
-      bottom: `S${String(session.parentIndex).padStart(2, '0')}E${String(session.index).padStart(2, '0')} ${session.title}`,
+    const top = session.grandparentTitle || session.parentTitle || session.title || ''
+    const hasSeason = session.parentIndex != null
+    const hasEpisode = session.index != null
+    let bottom = ''
+    if (hasSeason || hasEpisode) {
+      const season = hasSeason ? String(session.parentIndex).padStart(2, '0') : ''
+      const episode = hasEpisode ? String(session.index).padStart(2, '0') : ''
+      const code = `S${season}E${episode}`
+      bottom = session.title ? `${code} ${session.title}` : code
+    } else if (session.title && session.title !== top) {
+      bottom = session.title
     }
+    return {top, bottom}
   }
   return {top: session.title, bottom: session.year ? `(${session.year})` : ''}
 }

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 )
 
@@ -35,8 +34,12 @@ func (a *Application) executeRenderSpec(ctx context.Context, spec renderJobSpec,
 			return "", newRenderStageFailure("source", "source_unavailable", err)
 		}
 		defer capabilityRelease()
-	} else {
-		sourceURL = fmt.Sprintf("%s%s?X-Plex-Token=%s", a.config.Plex.Host, spec.PartKey, a.config.Plex.Token)
+	} else if spec.PartFile == "" {
+		var err error
+		sourceURL, err = a.buildPlexSourceURL(spec.PartKey, a.config.Plex.Token)
+		if err != nil {
+			return "", newRenderStageFailure("source", "source_unavailable", err)
+		}
 	}
 	// Prefer the local filesystem path over a Plex HTTP URL when available.
 	// configureFFmpegHTTPRecovery is a no-op for local paths so no cleanup is needed.

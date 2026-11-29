@@ -267,6 +267,9 @@ func TestTranscodeArgsPreviewStreamsRenderSeeks(t *testing.T) {
 	if got := renderOut["map_chapters"]; got != -1 {
 		t.Errorf("render map_chapters = %v, want -1", got)
 	}
+	if got := renderOut["map_metadata"]; got != -1 {
+		t.Errorf("render map_metadata = %v, want -1", got)
+	}
 }
 
 // TestTranscodeSpecZeroAudioModeIsStandard pins the zero-value AudioMode to
