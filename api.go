@@ -1256,7 +1256,7 @@ func (a *API) previewStream(ctx fiber.Ctx) error {
 			// Legacy previews select a live session rather than an explicit library
 			// source, so they must not consult durable source-scoped cues.
 			if !ok && previewPartIdStr != "" && isSupportedTextSubtitle(source) {
-				entries, ok = a.app.readStoredSubtitleCues(operationCtx, ratingKeyStr, metadataItem, previewMedia, previewPart, subtitleIndex)
+				entries, ok = a.app.readDurableSubtitleCuesForResolvedSource(operationCtx, ratingKeyStr, metadataItem, previewMedia, previewPart, subtitleIndex)
 			}
 			if ok {
 				subtitleFile, err = WriteClipSRT(entries, fromMs, toMs, subtitleOffsetMs)
@@ -1270,7 +1270,12 @@ func (a *API) previewStream(ctx fiber.Ctx) error {
 				if !isSupportedTextSubtitle(source) {
 					return errors.New("subtitle codec is not supported")
 				}
-				subtitleFile, err = a.app.prepareExternalSubtitleWithToken(operationCtx, source, fromMs, toMs, []int64{subtitleOffsetMs}, a.app.plexSourceToken(operationCtx, userScoped))
+				entries, downloadErr := a.app.downloadExternalSubtitleEntriesWithToken(operationCtx, source, a.app.plexSourceToken(operationCtx, userScoped))
+				if downloadErr != nil {
+					return newPreviewUpstreamFailure("preview subtitle source unavailable", downloadErr)
+				}
+				a.app.cacheResolvedSubtitleEntries(operationCtx, ratingKeyStr, metadataItem, previewMedia, previewPart, subtitleIndex, entries, userScoped)
+				subtitleFile, err = WriteClipSRT(entries, fromMs, toMs, subtitleOffsetMs)
 				if err != nil {
 					if errors.Is(err, ErrNoUsableSubtitleCues) {
 						subtitleFile = ""
@@ -1280,10 +1285,10 @@ func (a *API) previewStream(ctx fiber.Ctx) error {
 				}
 			} else {
 				acquireCtx, cancelAcquire := context.WithTimeout(operationCtx, renderFFmpegAcquireTimeout)
-				release, acquireErr := a.app.acquireFFmpeg(acquireCtx)
+				release, acquireErr := a.app.acquireSubtitleExtract(acquireCtx)
 				cancelAcquire()
 				if acquireErr != nil {
-					return newPreviewUpstreamFailure("preview encoder capacity is unavailable", acquireErr)
+					return newPreviewUpstreamFailure("preview subtitle capacity is unavailable", acquireErr)
 				}
 				subtitleCtx, cancelSubtitle := context.WithTimeout(operationCtx, renderPreviewTimeout)
 				subtitleFile, err = func() (string, error) {

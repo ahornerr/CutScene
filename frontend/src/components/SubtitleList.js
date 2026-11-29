@@ -1,7 +1,13 @@
+import {memo, useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {Box, IconButton, InputAdornment, TextField, Typography} from "@mui/material";
 import StateMessage from "./StateMessage";
 import {millisToDuration} from "../utils";
 import {renderSubtitleMarkup, stripSubtitleMarkup} from "./subtitle-markup";
+
+const WINDOW_THRESHOLD = 120
+const ESTIMATED_ROW_HEIGHT = 44
+const OVERSCAN_ROWS = 28
+const DEFAULT_VIEWPORT_HEIGHT = 420
 
 // Inline SVG icons — avoids adding @mui/icons-material as a dependency.
 function SearchIcon(props) {
@@ -19,15 +25,120 @@ function ClearIcon(props) {
   )
 }
 
+function computeWindowRange(total, scrollTop, viewportHeight) {
+  const effectiveHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
+  const visibleCount = Math.max(12, Math.ceil(effectiveHeight / ESTIMATED_ROW_HEIGHT))
+  const firstVisible = Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_HEIGHT))
+  const start = Math.max(0, firstVisible - OVERSCAN_ROWS)
+  const end = Math.min(total, firstVisible + visibleCount + OVERSCAN_ROWS)
+  return {start, end}
+}
+
 // Subtitle list with search. Rows are focusable, keyboard-activatable buttons
 // that support single selection (Enter/Space/click) and shift-range selection
-// (Shift+click or Shift+Enter) in full-list mode.
+// (Shift+click or Shift+Enter) in full-list mode. Large tracks are windowed so
+// mounting and filtering thousands of cues stays responsive.
 export default function SubtitleList({
   mode, entries, totalCount, anchor, selectionRange,
   onPick, search, onSearchChange, onClearSearch,
   loading, error, listRef,
 }) {
   const isFull = mode === 'full'
+  const shouldWindow = entries.length > WINDOW_THRESHOLD
+
+  const containerRef = useRef(null)
+  const rafRef = useRef(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT)
+
+  // Reset scroll offset when switching between full list and search results or
+  // when a new track loads.
+  const prevModeRef = useRef(mode)
+  const prevTotalRef = useRef(totalCount)
+  useEffect(() => {
+    if (prevModeRef.current !== mode || prevTotalRef.current !== totalCount) {
+      prevModeRef.current = mode
+      prevTotalRef.current = totalCount
+      setScrollTop(0)
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0
+      }
+    }
+  }, [mode, totalCount])
+
+  useEffect(() => () => {
+    if (rafRef.current != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafRef.current)
+    }
+  }, [])
+
+  const setMergedRef = useCallback((node) => {
+    containerRef.current = node
+    if (typeof listRef === 'function') {
+      listRef(node)
+    } else if (listRef && typeof listRef === 'object') {
+      listRef.current = node
+    }
+    if (node && node.clientHeight > 0) {
+      setViewportHeight(node.clientHeight)
+    }
+  }, [listRef])
+
+  const handleScroll = useCallback((event) => {
+    if (!shouldWindow) return
+    const target = event.currentTarget
+    const nextScrollTop = target.scrollTop
+    const nextHeight = target.clientHeight
+    const apply = () => {
+      rafRef.current = null
+      setScrollTop(prev => (Math.abs(prev - nextScrollTop) >= ESTIMATED_ROW_HEIGHT ? nextScrollTop : prev))
+      if (nextHeight > 0) {
+        setViewportHeight(prev => (prev !== nextHeight ? nextHeight : prev))
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      if (rafRef.current == null) {
+        rafRef.current = requestAnimationFrame(apply)
+      }
+    } else {
+      apply()
+    }
+  }, [shouldWindow])
+
+  // When an anchor is chosen in full-list mode (for example after picking a
+  // search match), keep the window centered on the anchor on the very render
+  // that activates it so scrollIntoView can always locate [data-idx=anchor].
+  const windowRange = useMemo(() => {
+    if (!shouldWindow) {
+      return {start: 0, end: entries.length}
+    }
+    const base = computeWindowRange(entries.length, scrollTop, viewportHeight)
+    if (isFull && anchor >= 0 && anchor < entries.length && (anchor < base.start || anchor >= base.end)) {
+      const effectiveHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
+      const visibleCount = Math.max(12, Math.ceil(effectiveHeight / ESTIMATED_ROW_HEIGHT))
+      const start = Math.max(0, anchor - OVERSCAN_ROWS)
+      const end = Math.min(entries.length, anchor + visibleCount + OVERSCAN_ROWS)
+      return {start, end}
+    }
+    return base
+  }, [shouldWindow, entries.length, scrollTop, viewportHeight, isFull, anchor])
+
+  // Keep scroll state in sync after jumping to an off-window anchor.
+  useEffect(() => {
+    if (!shouldWindow || !isFull || anchor < 0 || anchor >= entries.length) return
+    const base = computeWindowRange(entries.length, scrollTop, viewportHeight)
+    if (anchor < base.start || anchor >= base.end) {
+      const targetTop = Math.max(0, anchor * ESTIMATED_ROW_HEIGHT - Math.floor((viewportHeight || DEFAULT_VIEWPORT_HEIGHT) / 2))
+      setScrollTop(targetTop)
+      if (containerRef.current) {
+        containerRef.current.scrollTop = targetTop
+      }
+    }
+  }, [shouldWindow, isFull, anchor, entries.length, scrollTop, viewportHeight])
+
+  const visibleEntries = shouldWindow ? entries.slice(windowRange.start, windowRange.end) : entries
+  const topSpacerHeight = shouldWindow ? windowRange.start * ESTIMATED_ROW_HEIGHT : 0
+  const bottomSpacerHeight = shouldWindow ? Math.max(0, entries.length - windowRange.end) * ESTIMATED_ROW_HEIGHT : 0
 
   return (
     <Box sx={{display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1}}>
@@ -61,7 +172,8 @@ export default function SubtitleList({
         aria-live="polite"
         aria-busy={loading || undefined}
         className="cs-scroll"
-        ref={listRef}
+        ref={setMergedRef}
+        onScroll={handleScroll}
         sx={{
           mt: 1, flex: 1, minHeight: {xs: 280, sm: 240}, maxHeight: {xs: '48vh', md: '42vh'},
           overflowY: 'auto',
@@ -81,31 +193,27 @@ export default function SubtitleList({
             hint={isFull ? undefined : 'Try a different search term.'}
           />
         ) : (
-          entries.map((entry, displayIdx) => {
-            const fullIdx = isFull ? displayIdx : entry._fullIdx
-            const selected = isFull && fullIdx >= selectionRange.from && fullIdx <= selectionRange.to
-            return (
-              <SubtitleRow
-                key={fullIdx}
-                entry={entry}
-                selected={selected}
-                isAnchor={isFull && fullIdx === anchor}
-                fullIdx={fullIdx}
-                onClick={e => onPick(fullIdx, e.shiftKey)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    if (e.shiftKey && isFull) {
-                      e.preventDefault()
-                      onPick(fullIdx, true)
-                    }
-                    // non-shift: let native activation fire onClick
-                  } else if (e.key === 'Escape' && !isFull) {
-                    onClearSearch()
-                  }
-                }}
-              />
-            )
-          })
+          <>
+            {topSpacerHeight > 0 && <div aria-hidden="true" style={{height: topSpacerHeight}}/>}
+            {visibleEntries.map((entry, sliceIdx) => {
+              const displayIdx = windowRange.start + sliceIdx
+              const fullIdx = isFull ? displayIdx : entry._fullIdx
+              const selected = isFull && fullIdx >= selectionRange.from && fullIdx <= selectionRange.to
+              return (
+                <SubtitleRow
+                  key={fullIdx}
+                  entry={entry}
+                  selected={selected}
+                  isAnchor={isFull && fullIdx === anchor}
+                  isFull={isFull}
+                  fullIdx={fullIdx}
+                  onPick={onPick}
+                  onClearSearch={onClearSearch}
+                />
+              )
+            })}
+            {bottomSpacerHeight > 0 && <div aria-hidden="true" style={{height: bottomSpacerHeight}}/>}
+          </>
         )}
       </Box>
 
@@ -118,45 +226,33 @@ export default function SubtitleList({
   )
 }
 
-function SubtitleRow({entry, selected, isAnchor, fullIdx, onClick, onKeyDown}) {
+const SubtitleRow = memo(function SubtitleRow({entry, selected, isAnchor, isFull, fullIdx, onPick, onClearSearch}) {
+  const plainText = entry._plainText ?? stripSubtitleMarkup(entry.text)
+  const timestamp = entry._formattedStart ?? millisToDuration(entry.start)
+  const className = `cs-focusable cs-sub-row${selected ? ' cs-sub-row--selected' : ''}${isAnchor ? ' cs-sub-row--anchor' : ''}`
+
   return (
-    <Box
-      component="button"
+    <button
       type="button"
-      onClick={onClick}
-      onKeyDown={onKeyDown}
+      onClick={e => onPick(fullIdx, e.shiftKey)}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if (e.shiftKey && isFull) {
+            e.preventDefault()
+            onPick(fullIdx, true)
+          }
+          // non-shift: let native activation fire onClick
+        } else if (e.key === 'Escape' && !isFull) {
+          onClearSearch()
+        }
+      }}
       data-idx={fullIdx}
       aria-pressed={selected}
-      aria-label={`Subtitle at ${millisToDuration(entry.start)}: ${stripSubtitleMarkup(entry.text)}${selected ? ', selected' : ''}`}
-      className="cs-focusable"
-      sx={{
-        display: 'flex',
-        alignItems: 'flex-start',
-        gap: 1.25,
-        width: '100%',
-        textAlign: 'left',
-        px: {xs: 1.25, sm: 1.5},
-        py: {xs: 1.1, sm: 0.85},
-        cursor: 'pointer',
-        backgroundColor: selected ? 'rgba(255,115,0,0.16)' : 'transparent',
-        border: 0,
-        borderLeft: isAnchor ? '3px solid #ff7300' : '3px solid transparent',
-        borderBottom: '1px solid rgba(255,255,255,0.05)',
-        color: 'inherit',
-        font: 'inherit',
-        transition: 'background-color 120ms ease',
-        '&:hover': {backgroundColor: selected ? 'rgba(255,115,0,0.24)' : 'rgba(255,255,255,0.05)'},
-      }}
+      aria-label={`Subtitle at ${timestamp}: ${plainText}${selected ? ', selected' : ''}`}
+      className={className}
     >
-      <Typography
-        variant="caption"
-        sx={{minWidth: {xs: 68, sm: 74}, flexShrink: 0, fontFamily: 'var(--cs-mono-font)', color: selected ? '#ffd9b0' : 'text.secondary', pt: '1px'}}
-      >
-        {millisToDuration(entry.start)}
-      </Typography>
-      <Typography variant="body2" sx={{flex: 1, whiteSpace: 'pre-wrap'}}>
-        {renderSubtitleMarkup(entry.text)}
-      </Typography>
-    </Box>
+      <span className="cs-sub-time">{timestamp}</span>
+      <span className="cs-sub-text">{renderSubtitleMarkup(entry.text)}</span>
+    </button>
   )
-}
+})

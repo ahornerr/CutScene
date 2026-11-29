@@ -322,3 +322,61 @@
     font-size: 1.2rem;
   }
 }
+
+/* Subtitle list rows use static classes instead of per-row Emotion sx objects
+   so large subtitle tracks stay responsive while scrolling and searching. */
+.cs-sub-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 6.8px 12px;
+  cursor: pointer;
+  background-color: transparent;
+  border: 0;
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+  color: inherit;
+  font: inherit;
+  transition: background-color 120ms ease;
+}
+.cs-sub-row:hover {
+  background-color: rgba(255,255,255,0.05);
+}
+.cs-sub-row--selected {
+  background-color: rgba(255,115,0,0.16);
+}
+.cs-sub-row--selected:hover {
+  background-color: rgba(255,115,0,0.24);
+}
+.cs-sub-row--anchor {
+  border-left-color: #ff7300;
+}
+.cs-sub-time {
+  min-width: 74px;
+  flex-shrink: 0;
+  font-family: var(--cs-mono-font);
+  font-size: 0.75rem;
+  line-height: 1.66;
+  color: rgba(255,255,255,0.65);
+  padding-top: 1px;
+}
+.cs-sub-row--selected .cs-sub-time {
+  color: #ffd9b0;
+}
+.cs-sub-text {
+  flex: 1;
+  font-size: 0.875rem;
+  line-height: 1.43;
+  white-space: pre-wrap;
+}
+@media (max-width: 599px) {
+  .cs-sub-row {
+    padding: 8.8px 10px;
+  }
+  .cs-sub-time {
+    min-width: 68px;
+  }
+}
+

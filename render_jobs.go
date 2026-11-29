@@ -362,13 +362,24 @@ type ffmpegLimiter struct {
 	slots chan struct{}
 }
 
-const defaultFFmpegConcurrency = 2
+const (
+	defaultFFmpegConcurrency          = 2
+	defaultSubtitleExtractConcurrency = 4
+)
 
 func normalizeFFmpegConcurrency(size int) int {
 	if size <= 0 {
 		return defaultFFmpegConcurrency
 	}
 	return size
+}
+
+func normalizeSubtitleExtractConcurrency(ffmpegConcurrency int) int {
+	slots := normalizeFFmpegConcurrency(ffmpegConcurrency) * 2
+	if slots < defaultSubtitleExtractConcurrency {
+		slots = defaultSubtitleExtractConcurrency
+	}
+	return slots
 }
 
 func newFFmpegLimiter(size int) *ffmpegLimiter {
@@ -387,12 +398,26 @@ func (l *ffmpegLimiter) acquire(ctx context.Context) (func(), error) {
 	}
 }
 
-var fallbackFFmpegLimiter = newFFmpegLimiter(defaultFFmpegConcurrency)
+var (
+	fallbackFFmpegLimiter          = newFFmpegLimiter(defaultFFmpegConcurrency)
+	fallbackSubtitleExtractLimiter = newFFmpegLimiter(defaultSubtitleExtractConcurrency)
+)
 
 func (a *Application) acquireFFmpeg(ctx context.Context) (func(), error) {
 	limiter := a.ffmpegLimiter
 	if limiter == nil {
 		limiter = fallbackFFmpegLimiter
+	}
+	return limiter.acquire(ctx)
+}
+
+// acquireSubtitleExtract gates lightweight demux-only subtitle extraction
+// (no video/audio decoding or GPU encoding) separately from video transcodes
+// so browsing subtitles and preparing preview cues never starve encoder slots.
+func (a *Application) acquireSubtitleExtract(ctx context.Context) (func(), error) {
+	limiter := a.subtitleExtractLimiter
+	if limiter == nil {
+		limiter = fallbackSubtitleExtractLimiter
 	}
 	return limiter.acquire(ctx)
 }

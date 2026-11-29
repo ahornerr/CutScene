@@ -731,10 +731,11 @@ func ParseSRT(filename string) ([]SubtitleEntry, error) {
 	var start, end int64
 	var textLines []string
 
-	// state: 0 = awaiting sequence number, 1 = awaiting timestamp, 2 = collecting text
+	// state: 0 = awaiting sequence number, 1 = awaiting timestamp, 2 = collecting text, 3 = skipping zero-duration cue
 	state := 0
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
 
@@ -749,8 +750,13 @@ func ParseSRT(filename string) ([]SubtitleEntry, error) {
 				var startErr, endErr error
 				start, startErr = parseSRTTimestamp(strings.TrimSpace(parts[0]))
 				end, endErr = parseSRTTimestamp(strings.TrimSpace(parts[1]))
-				if startErr != nil || endErr != nil || end <= start {
+				if startErr != nil || endErr != nil || end < start {
 					return entries, errors.New("invalid SRT cue timestamp")
+				}
+				if end == start {
+					textLines = textLines[:0]
+					state = 3
+					continue
 				}
 				textLines = textLines[:0]
 				state = 2
@@ -772,6 +778,10 @@ func ParseSRT(filename string) ([]SubtitleEntry, error) {
 				// that contain only font wrappers are dropped without ending
 				// the cue.
 				textLines = append(textLines, stripped)
+			}
+		case 3: // skipping text lines of a zero-duration cue
+			if strings.TrimSpace(line) == "" {
+				state = 0
 			}
 		}
 	}
@@ -1007,17 +1017,59 @@ func subtitleOffsetArgument(offsets []int64) (int64, error) {
 	return offsets[0], nil
 }
 
-func extractSubtitleContextRaw(ctx context.Context, url, from, to string, subtitleIndex int) (string, error) {
-	tmpFile := fmt.Sprintf("/tmp/cutscene_sub_%d.srt", time.Now().UnixNano())
+const (
+	// subtitleSeekLookbackMs seeks slightly before the clip start so cues that
+	// begin before `from` and overlap into the clip are still captured without
+	// scanning from the start of the media file.
+	subtitleSeekLookbackMs int64 = 15 * 1000
+	// subtitleSeekTailMs adds a brief margin past `to` before stopping the
+	// demuxer so boundary cues are not truncated before WriteClipSRT clips them.
+	subtitleSeekTailMs int64 = 2 * 1000
+)
 
+func extractSubtitleContextRaw(ctx context.Context, url, from, to string, subtitleIndex int) (string, error) {
+	fromMs, err := ParseTimestampToMs(from)
+	if err != nil {
+		return "", fmt.Errorf("invalid subtitle extraction start: %w", err)
+	}
+	toMs, err := ParseTimestampToMs(to)
+	if err != nil || toMs <= fromMs {
+		return "", fmt.Errorf("invalid subtitle extraction range")
+	}
+
+	seekFromMs := fromMs - subtitleSeekLookbackMs
+	if seekFromMs < 0 {
+		seekFromMs = 0
+	}
+	stopAtMs := saturatingAddInt64(toMs, subtitleSeekTailMs)
+
+	rawFile, err := os.CreateTemp("", "cutscene_sub_raw_*.srt")
+	if err != nil {
+		return "", err
+	}
+	tmpFile := rawFile.Name()
+	_ = rawFile.Close()
+	defer os.Remove(tmpFile)
+
+	// Fast input-side seek with -copyts preserves exact source-relative cue
+	// timestamps across FFmpeg versions while skipping the preceding media
+	// instead of demuxing from 00:00:00. Discarding video and audio avoids
+	// unnecessary decoding and probing overhead.
 	inputArgs := ffmpeg.KwArgs{
-		"hide_banner": "",
-		"loglevel":    "error",
+		"hide_banner":     "",
+		"loglevel":        "error",
+		"copyts":          "",
+		"probesize":       "1M",
+		"analyzeduration": "1M",
+		"discard:v":       "all",
+		"discard:a":       "all",
+	}
+	if seekFromMs > 0 {
+		inputArgs["ss"] = formatRenderTimestamp(seekFromMs)
 	}
 
 	outputArgs := ffmpeg.KwArgs{
-		"ss":  from,
-		"to":  to,
+		"to":  formatRenderTimestamp(stopAtMs),
 		"map": fmt.Sprintf("0:s:%d", subtitleIndex),
 		"c:s": "srt",
 	}
@@ -1026,7 +1078,7 @@ func extractSubtitleContextRaw(ctx context.Context, url, from, to string, subtit
 	errBuff := &boundedBuffer{max: 64 << 10}
 	input := ffmpeg.Input(url, inputArgs)
 	output := ffmpeg.OutputContext(ctx, []*ffmpeg.Stream{input}, tmpFile, outputArgs)
-	err := output.
+	err = output.
 		OverWriteOutput().
 		WithErrorOutput(errBuff).
 		Run()
@@ -1036,22 +1088,20 @@ func extractSubtitleContextRaw(ctx context.Context, url, from, to string, subtit
 
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		_ = os.Remove(tmpFile)
 		return "", fmt.Errorf("subtitle extraction failed:\n%s", errBuff.String())
 	}
 	if err != nil {
-		_ = os.Remove(tmpFile)
-		return "", err
-	}
-	if err := validateSubtitleFileForBurn(tmpFile); err != nil {
-		_ = os.Remove(tmpFile)
 		return "", err
 	}
 	if diagnostic := redactedDiagnostic(errors.New(errBuff.String())); diagnostic != "" {
 		fmt.Fprintln(os.Stderr, diagnostic)
 	}
 
-	return tmpFile, err
+	entries, err := ParseSRT(tmpFile)
+	if err != nil {
+		return "", fmt.Errorf("could not parse extracted subtitle: %w", err)
+	}
+	return WriteClipSRT(entries, fromMs, toMs, 0)
 }
 
 func ParseTimestampToMs(ts string) (int64, error) {
