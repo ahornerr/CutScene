@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 
+	"github.com/LukeHagar/plexgo/models/components"
 	pgx "github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
@@ -726,154 +726,95 @@ func sharedSubtitleSourceCoordinate(candidate sharedSubtitleCandidate) string {
 	return fmt.Sprintf("%s:%s:%d:%d", candidate.SectionUUID, candidate.RatingKey, candidate.MediaID, candidate.PartID)
 }
 
-func (a *Application) callerSectionSourceSet(ctx context.Context, resolver *PlexResourceResolver, sectionKey, sectionType string) (map[string]struct{}, int, int, error) {
+// callerSectionHasSource proves membership using Plex's exact id filter. A
+// singleton response is essential: a server ignoring the filter is not proof.
+func (a *Application) callerSectionHasSource(ctx context.Context, resolver *PlexResourceResolver, sectionKey, sectionType string, candidate sharedSubtitleCandidate) (bool, error) {
 	access := PlexAccessFromContext(ctx)
-	if access == nil || resolver == nil || !validSharedSectionKey(sectionKey) {
-		return nil, 0, 0, errors.New("shared subtitle visibility is unavailable")
-	}
 	typeValue := map[string]string{"movie": "1", "show": "4"}[sectionType]
-	if typeValue == "" {
-		return nil, 0, 0, errors.New("shared subtitle visibility is unavailable")
+	if access == nil || resolver == nil || !validSharedSectionKey(sectionKey) || typeValue == "" || strings.TrimSpace(candidate.RatingKey) == "" {
+		return false, errors.New("shared subtitle visibility is unavailable")
 	}
-	sources := make(map[string]struct{})
-	seenPages := make(map[string]bool)
-	previousStart := -1
-	itemsSeen := 0
-	for pageCount, start := 1, 0; pageCount <= maxSharedSubtitleAuthorizationPages; pageCount++ {
-		if start == previousStart {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		previousStart = start
-		values := url.Values{}
-		values.Set("type", typeValue)
-		values.Set("X-Plex-Container-Start", strconv.Itoa(start))
-		values.Set("X-Plex-Container-Size", strconv.Itoa(indexLibraryPageSize))
-		path := "/library/sections/" + url.PathEscape(sectionKey) + "/all?" + values.Encode()
-		request, err := newPlexRequest(ctx, access, http.MethodGet, path)
-		if err != nil {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		request.Header.Set("Accept", "application/json")
-		request.Header.Set("X-Plex-Accept", "application/json")
-		response, err := resolver.DoPlexRequest(ctx, access, request)
-		if err != nil {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		if response == nil {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			response.Body.Close()
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		if err := validatePlexJSONResponse(response); err != nil {
-			response.Body.Close()
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		var page plexMetadataResponse
-		decodeErr := readBoundedJSON(response.Body, &page)
-		response.Body.Close()
-		if decodeErr != nil || page.MediaContainer == nil {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		if page.MediaContainer.Offset != 0 && page.MediaContainer.Offset != start {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle visibility is unavailable")
-		}
-		items := page.MediaContainer.Metadata
-		itemsSeen += len(items)
-		if itemsSeen > maxSharedSubtitleAuthorizationItems {
-			return nil, pageCount, itemsSeen, errors.New("shared subtitle authorization budget exceeded")
-		}
-		if len(items) > 0 {
-			pageKey := stringValue(items[0].RatingKey) + ":" + stringValue(items[len(items)-1].RatingKey)
-			if seenPages[pageKey] {
-				return sources, pageCount, itemsSeen, nil
-			}
-			seenPages[pageKey] = true
-		}
-		for i := range items {
-			item := &items[i]
-			if item.Type != "movie" && item.Type != "episode" {
-				continue
-			}
-			media, part, err := selectLibraryMetadataSourceForDiscovery(item)
-			if err != nil || media == nil || part == nil {
-				continue
-			}
-			sources[fmt.Sprintf("%s:%d:%d", stringValue(item.RatingKey), media.ID, part.ID)] = struct{}{}
-		}
-		if len(items) == 0 || len(items) < indexLibraryPageSize {
-			return sources, pageCount, itemsSeen, nil
-		}
-		if page.MediaContainer.TotalSize > 0 && start+len(items) >= page.MediaContainer.TotalSize {
-			return sources, pageCount, itemsSeen, nil
-		}
-		start += len(items)
+	// Plex omits totalSize if pagination is not requested. Request two rows
+	// so an ignored filter cannot look like a one-item response.
+	values := url.Values{"type": {typeValue}, "id": {candidate.RatingKey}, "X-Plex-Container-Start": {"0"}, "X-Plex-Container-Size": {"2"}}
+	path := "/library/sections/" + url.PathEscape(sectionKey) + "/all?" + values.Encode()
+	request, err := newPlexRequest(ctx, access, http.MethodGet, path)
+	if err != nil {
+		return false, err
 	}
-	return nil, maxSharedSubtitleAuthorizationPages, itemsSeen, errors.New("shared subtitle authorization page budget exceeded")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("X-Plex-Accept", "application/json")
+	response, err := resolver.DoPlexRequest(ctx, access, request)
+	if err != nil {
+		return false, err
+	}
+	if response == nil || response.Body == nil {
+		return false, errors.New("shared subtitle visibility is unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == 400 || response.StatusCode == 401 || response.StatusCode == 403 || response.StatusCode == 404 || response.StatusCode == 410 {
+			return false, nil
+		}
+		return false, errors.New("shared subtitle visibility is unavailable")
+	}
+	if err := validatePlexJSONResponse(response); err != nil {
+		return false, err
+	}
+	var page struct {
+		MediaContainer *struct {
+			Metadata  []components.Metadata `json:"Metadata"`
+			TotalSize *int                  `json:"totalSize"`
+			Size      *int                  `json:"size"`
+			Offset    *int                  `json:"offset"`
+		} `json:"MediaContainer"`
+	}
+	if err := readBoundedJSON(response.Body, &page); err != nil || page.MediaContainer == nil {
+		return false, errors.New("shared subtitle visibility is unavailable")
+	}
+	c := page.MediaContainer
+	if c.TotalSize == nil || *c.TotalSize < 0 || *c.TotalSize > 1 || len(c.Metadata) != *c.TotalSize || (c.Size != nil && *c.Size != len(c.Metadata)) || (c.Offset != nil && *c.Offset != 0) {
+		return false, errors.New("shared subtitle visibility is unavailable")
+	}
+	if len(c.Metadata) == 0 {
+		return false, nil
+	}
+	item := &c.Metadata[0]
+	expectedType := map[string]string{"movie": "movie", "show": "episode"}[sectionType]
+	if stringValue(item.RatingKey) != candidate.RatingKey || item.Type != expectedType {
+		return false, nil
+	}
+	media, part, err := selectLibraryMetadataSourceForDiscovery(item)
+	return err == nil && media != nil && part != nil && media.ID == candidate.MediaID && part.ID == candidate.PartID, nil
 }
 
 func (a *Application) authorizeSharedSubtitleCandidatesBySection(ctx context.Context, resolver *PlexResourceResolver, candidates []sharedSubtitleCandidate, sectionTypes, sectionKeys map[string]string) ([]sharedSubtitleCandidate, error) {
-	if len(candidates) == 0 {
-		return []sharedSubtitleCandidate{}, nil
-	}
-	bySection := make(map[string][]sharedSubtitleCandidate)
-	for _, candidate := range candidates {
-		if candidate.MachineIdentifier != a.machineIdentifier || strings.TrimSpace(candidate.SectionUUID) == "" || strings.TrimSpace(candidate.ScanID) == "" || !validSharedSectionKey(candidate.SectionKey) {
-			continue
-		}
-		if sectionTypes[candidate.SectionUUID] != candidate.SectionType || sectionKeys[candidate.SectionUUID] == "" {
-			continue
-		}
-		bySection[candidate.SectionUUID] = append(bySection[candidate.SectionUUID], candidate)
-	}
-	if len(bySection) > maxSharedSubtitleAuthorizationSections {
-		return nil, errors.New("shared subtitle authorization budget exceeded")
-	}
 	checked := make(map[string]bool)
 	allowed := make(map[string]bool)
-	sectionSources := make(map[string]map[string]struct{}, len(bySection))
-	totalPages, totalItems := 0, 0
-	for sectionUUID, sectionCandidates := range bySection {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		sources, pages, items, err := a.callerSectionSourceSet(ctx, resolver, sectionKeys[sectionUUID], sectionTypes[sectionUUID])
-		if err != nil {
-			return nil, err
-		}
-		totalPages += pages
-		totalItems += items
-		if totalPages > maxSharedSubtitleAuthorizationPages || totalItems > maxSharedSubtitleAuthorizationItems {
-			return nil, errors.New("shared subtitle authorization budget exceeded")
-		}
-		sectionSources[sectionUUID] = sources
-		for _, candidate := range sectionCandidates {
-			key := sharedSubtitleSourceCoordinate(candidate)
-			if _, seen := checked[key]; seen {
-				continue
-			}
-			if len(checked) >= maxSharedSubtitleSourceChecks {
-				return nil, errors.New("shared subtitle authorization budget exceeded")
-			}
-			checked[key] = true
-			if _, visible := sources[fmt.Sprintf("%s:%d:%d", candidate.RatingKey, candidate.MediaID, candidate.PartID)]; !visible {
-				allowed[key] = false
-				continue
-			}
-			if _, err := a.GetLibrarySource(ctx, candidate.RatingKey, candidate.MediaID, candidate.PartID); err != nil {
-				if isSharedSourceRejection(err) {
-					allowed[key] = false
-					continue
-				}
-				return nil, errors.New("shared subtitle visibility is unavailable")
-			}
-			allowed[key] = true
-		}
-	}
 	result := make([]sharedSubtitleCandidate, 0, minInt(maxSharedSubtitleAuthorizedHits, len(candidates)))
 	for _, candidate := range candidates {
-		if allowed[sharedSubtitleSourceCoordinate(candidate)] {
+		if candidate.MachineIdentifier != a.machineIdentifier || strings.TrimSpace(candidate.SectionUUID) == "" || strings.TrimSpace(candidate.ScanID) == "" || !validSharedSectionKey(candidate.SectionKey) || sectionTypes[candidate.SectionUUID] != candidate.SectionType || !validSharedSectionKey(sectionKeys[candidate.SectionUUID]) {
+			continue
+		}
+		key := sharedSubtitleSourceCoordinate(candidate)
+		if !checked[key] {
+			if len(checked) >= maxSharedSubtitleSourceChecks {
+				continue
+			}
+			checked[key] = true
+			visible, err := a.callerSectionHasSource(ctx, resolver, sectionKeys[candidate.SectionUUID], candidate.SectionType, candidate)
+			if err != nil {
+				return nil, err
+			}
+			if visible {
+				_, err = a.GetLibrarySource(ctx, candidate.RatingKey, candidate.MediaID, candidate.PartID)
+				if err != nil && !isSharedSourceRejection(err) {
+					return nil, errors.New("shared subtitle visibility is unavailable")
+				}
+				allowed[key] = err == nil
+			}
+		}
+		if allowed[key] {
 			result = append(result, candidate)
 			if len(result) >= maxSharedSubtitleAuthorizedHits {
 				break

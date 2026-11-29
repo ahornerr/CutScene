@@ -407,7 +407,7 @@ func TestStreamIndexLibrarySectionSourcesStopPagination(t *testing.T) {
 	}
 }
 
-func TestCallerSectionSourceSetPaginationCycle(t *testing.T) {
+func TestCallerSectionSourceRejectsUnfilteredPage(t *testing.T) {
 	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -446,17 +446,10 @@ func TestCallerSectionSourceSetPaginationCycle(t *testing.T) {
 	}
 	ctx := ContextWithPlexAccess(context.Background(), access)
 
-	sources, pages, itemsSeen, err := app.callerSectionSourceSet(ctx, resolver, "1", "movie")
-	if err != nil {
-		t.Fatalf("expected nil error on cycle termination, got: %v", err)
+	visible, err := app.callerSectionHasSource(ctx, resolver, "1", "movie", sharedSubtitleCandidate{RatingKey: "1", MediaID: 101, PartID: 201})
+	if err == nil || visible || requestCount.Load() != 1 {
+		t.Fatalf("unfiltered page must fail closed: visible=%v requests=%d err=%v", visible, requestCount.Load(), err)
 	}
-	if pages > 5 {
-		t.Fatalf("expected pagination to terminate quickly on cycle, but did %d pages", pages)
-	}
-	if len(sources) != indexLibraryPageSize {
-		t.Fatalf("expected %d sources, got %d", indexLibraryPageSize, len(sources))
-	}
-	_ = itemsSeen
 }
 
 func TestDiscoverAndIndexSourcesSkipsPruningOnPaginationCycle(t *testing.T) {

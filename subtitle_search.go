@@ -43,9 +43,6 @@ const (
 	maxSharedSubtitleSourceChecks          = 100
 	maxSharedSubtitleAuthorizedHits        = 50
 	sharedSubtitleAuthorizationTimeout     = 10 * time.Second
-	maxSharedSubtitleAuthorizationSections = 32
-	maxSharedSubtitleAuthorizationPages    = 100
-	maxSharedSubtitleAuthorizationItems    = 10000
 	maxSubtitleLexicalCandidates           = 200
 	maxSubtitleSemanticCandidates          = 200
 	// Keep result windows focused enough to open directly as short clips.
