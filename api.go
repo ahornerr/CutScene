@@ -735,17 +735,48 @@ func newPreviewUpstreamFailure(message string, err error) error {
 
 type previewFFmpegRunner func(context.Context, string, string, string, string, int, Codec, io.Writer) error
 
+const previewFirstOutputTimeout = 90 * time.Second
+
 // runPreviewStream owns the successful encoder acquisition until the stream
 // writer has finished. It also flushes the response writer itself so a client
 // disconnect in the final buffered bytes cancels FFmpeg and follows the same
 // cleanup path as an earlier write error.
 func runPreviewStream(streamCtx context.Context, writer *bufio.Writer, release func(), cancelStream, finish func(), fileURL, from, to, subtitleFile string, subtitleIndex int, codec Codec, run previewFFmpegRunner) {
+	runPreviewStreamWithStartupTimeout(streamCtx, writer, release, cancelStream, finish, fileURL, from, to, subtitleFile, subtitleIndex, codec, previewFirstOutputTimeout, run)
+}
+
+func runPreviewStreamWithStartupTimeout(streamCtx context.Context, writer *bufio.Writer, release func(), cancelStream, finish func(), fileURL, from, to, subtitleFile string, subtitleIndex int, codec Codec, startupTimeout time.Duration, run previewFFmpegRunner) {
 	defer release()
 	defer cancelStream()
 	defer finish()
 
-	output := &previewClientDisconnectWriter{writer: writer, cancel: cancelStream}
+	var startupMu sync.Mutex
+	startupPending := true
+	timer := time.AfterFunc(startupTimeout, func() {
+		startupMu.Lock()
+		defer startupMu.Unlock()
+		if !startupPending {
+			return
+		}
+		startupPending = false
+		if streamCtx.Err() == nil {
+			log.Print("preview startup timed out before first output")
+			cancelStream()
+		}
+	})
+	disarm := func() {
+		startupMu.Lock()
+		defer startupMu.Unlock()
+		if startupPending {
+			startupPending = false
+			timer.Stop()
+		}
+	}
+	defer disarm()
+
+	output := &previewClientDisconnectWriter{writer: writer, cancel: cancelStream, onOutput: disarm}
 	err := run(streamCtx, fileURL, from, to, subtitleFile, subtitleIndex, codec, output)
+	disarm()
 	if flushErr := output.Flush(); err == nil {
 		err = flushErr
 	}
