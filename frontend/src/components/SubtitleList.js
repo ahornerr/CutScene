@@ -1,4 +1,4 @@
-import {memo, useCallback, useEffect, useMemo, useRef, useState} from "react";
+import {memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from "react";
 import {Box, IconButton, InputAdornment, TextField, Typography} from "@mui/material";
 import StateMessage from "./StateMessage";
 import {millisToDuration} from "../utils";
@@ -8,6 +8,7 @@ const WINDOW_THRESHOLD = 120
 const ESTIMATED_ROW_HEIGHT = 44
 const OVERSCAN_ROWS = 28
 const DEFAULT_VIEWPORT_HEIGHT = 420
+const SCROLL_UPDATE_THRESHOLD = 16
 
 // Inline SVG icons — avoids adding @mui/icons-material as a dependency.
 function SearchIcon(props) {
@@ -25,13 +26,55 @@ function ClearIcon(props) {
   )
 }
 
-function computeWindowRange(total, scrollTop, viewportHeight) {
+function buildRowOffsets(total, measuredHeights) {
+  const offsets = new Float64Array(total + 1)
+  let acc = 0
+  for (let i = 0; i < total; i++) {
+    offsets[i] = acc
+    acc += measuredHeights.get(i) ?? ESTIMATED_ROW_HEIGHT
+  }
+  offsets[total] = acc
+  return offsets
+}
+
+// Binary search for the row index spanning targetOffset. Always returns an
+// index in [0, total - 1] (when total > 0) so start <= end even if scrollTop
+// exceeds the estimated total height near the bottom of variable-height tracks.
+function findRowIndexAtOffset(offsets, targetOffset) {
+  const total = offsets.length - 1
+  if (total <= 0 || targetOffset <= 0) return 0
+  if (targetOffset >= offsets[total]) return total - 1
+
+  let lo = 0
+  let hi = total - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= targetOffset) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  return lo
+}
+
+function computeWindowRange(offsets, scrollTop, viewportHeight) {
+  const total = offsets.length - 1
+  if (total <= 0) return {start: 0, end: 0}
   const effectiveHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
-  const visibleCount = Math.max(12, Math.ceil(effectiveHeight / ESTIMATED_ROW_HEIGHT))
-  const firstVisible = Math.max(0, Math.floor(scrollTop / ESTIMATED_ROW_HEIGHT))
+  const firstVisible = findRowIndexAtOffset(offsets, scrollTop)
+  const lastVisible = findRowIndexAtOffset(offsets, scrollTop + effectiveHeight)
   const start = Math.max(0, firstVisible - OVERSCAN_ROWS)
-  const end = Math.min(total, firstVisible + visibleCount + OVERSCAN_ROWS)
+  const end = Math.min(total, Math.max(firstVisible + 1, lastVisible + 1) + OVERSCAN_ROWS)
   return {start, end}
+}
+
+function getMeasuredRowHeight(element) {
+  const rectHeight = typeof element.getBoundingClientRect === 'function'
+    ? element.getBoundingClientRect().height
+    : 0
+  if (rectHeight > 0) return rectHeight
+  return element.offsetHeight > 0 ? element.offsetHeight : 0
 }
 
 // Subtitle list with search. Rows are focusable, keyboard-activatable buttons
@@ -48,23 +91,32 @@ export default function SubtitleList({
 
   const containerRef = useRef(null)
   const rafRef = useRef(null)
-  const [scrollTop, setScrollTop] = useState(0)
-  const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT)
-
-  // Reset scroll offset when switching between full list and search results or
-  // when a new track loads.
+  const rowHeightsRef = useRef(new Map())
+  const prevEntriesRef = useRef(entries)
   const prevModeRef = useRef(mode)
   const prevTotalRef = useRef(totalCount)
-  useEffect(() => {
-    if (prevModeRef.current !== mode || prevTotalRef.current !== totalCount) {
-      prevModeRef.current = mode
-      prevTotalRef.current = totalCount
-      setScrollTop(0)
-      if (containerRef.current) {
-        containerRef.current.scrollTop = 0
-      }
-    }
-  }, [mode, totalCount])
+  // Tracks the last anchor that full-list mode has already centered/acknowledged
+  // so manual scrolling is never snapped back to an unchanged anchor.
+  const lastFullAnchorRef = useRef(-1)
+  const containerWidthRef = useRef(0)
+
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT)
+  const [layoutVersion, setLayoutVersion] = useState(0)
+
+  // Clear measured row heights synchronously when the displayed entry list changes
+  // so stale measurements from a previous track or search filter are never reused.
+  if (prevEntriesRef.current !== entries) {
+    prevEntriesRef.current = entries
+    rowHeightsRef.current = new Map()
+  }
+
+  const offsets = useMemo(() => {
+    if (!shouldWindow) return null
+    return buildRowOffsets(entries.length, rowHeightsRef.current)
+    // layoutVersion intentionally triggers prefix-offset recomputation after DOM measurement.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shouldWindow, entries, layoutVersion])
 
   useEffect(() => () => {
     if (rafRef.current != null && typeof cancelAnimationFrame === 'function') {
@@ -79,66 +131,182 @@ export default function SubtitleList({
     } else if (listRef && typeof listRef === 'object') {
       listRef.current = node
     }
-    if (node && node.clientHeight > 0) {
-      setViewportHeight(node.clientHeight)
+    if (node) {
+      if (node.clientHeight > 0) {
+        setViewportHeight(node.clientHeight)
+      }
+      if (node.clientWidth > 0) {
+        containerWidthRef.current = node.clientWidth
+      }
     }
   }, [listRef])
 
+  // Re-measure variable row heights if the scroll container's width changes
+  // (e.g., viewport resize or theater mode toggle) and track viewport height.
+  useEffect(() => {
+    const node = containerRef.current
+    if (!node || typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver(() => {
+      const nextHeight = node.clientHeight
+      const nextWidth = node.clientWidth
+      if (nextHeight > 0) {
+        setViewportHeight(prev => (prev !== nextHeight ? nextHeight : prev))
+      }
+      if (nextWidth > 0 && containerWidthRef.current > 0 && Math.abs(nextWidth - containerWidthRef.current) >= 1) {
+        containerWidthRef.current = nextWidth
+        rowHeightsRef.current.clear()
+        setLayoutVersion(v => v + 1)
+      } else if (nextWidth > 0) {
+        containerWidthRef.current = nextWidth
+      }
+    })
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
   const handleScroll = useCallback((event) => {
     if (!shouldWindow) return
-    const target = event.currentTarget
-    const nextScrollTop = target.scrollTop
-    const nextHeight = target.clientHeight
+    const fallbackScrollTop = event.currentTarget.scrollTop
+    const fallbackHeight = event.currentTarget.clientHeight
     const apply = () => {
       rafRef.current = null
-      setScrollTop(prev => (Math.abs(prev - nextScrollTop) >= ESTIMATED_ROW_HEIGHT ? nextScrollTop : prev))
+      const node = containerRef.current
+      const nextScrollTop = node ? node.scrollTop : fallbackScrollTop
+      const nextHeight = node ? node.clientHeight : fallbackHeight
+      setScrollTop(prev => (
+        nextScrollTop === 0 || Math.abs(prev - nextScrollTop) >= SCROLL_UPDATE_THRESHOLD
+          ? nextScrollTop
+          : prev
+      ))
       if (nextHeight > 0) {
         setViewportHeight(prev => (prev !== nextHeight ? nextHeight : prev))
       }
     }
     if (typeof requestAnimationFrame === 'function') {
       if (rafRef.current == null) {
-        rafRef.current = requestAnimationFrame(apply)
+        let ranSync = false
+        const id = requestAnimationFrame(() => {
+          ranSync = true
+          apply()
+        })
+        if (!ranSync) {
+          rafRef.current = id
+        }
       }
     } else {
       apply()
     }
   }, [shouldWindow])
 
-  // When an anchor is chosen in full-list mode (for example after picking a
-  // search match), keep the window centered on the anchor on the very render
-  // that activates it so scrollIntoView can always locate [data-idx=anchor].
+  // Only override the scroll-derived window on the render where full-list mode
+  // receives a new anchor (or returns from search mode with an active anchor)
+  // so scrollIntoView can immediately find [data-idx=anchor], without fighting
+  // subsequent manual scrolling.
+  const isNewFullAnchor = isFull && anchor >= 0 && anchor < entries.length && anchor !== lastFullAnchorRef.current
+
   const windowRange = useMemo(() => {
-    if (!shouldWindow) {
+    if (!shouldWindow || !offsets) {
       return {start: 0, end: entries.length}
     }
-    const base = computeWindowRange(entries.length, scrollTop, viewportHeight)
-    if (isFull && anchor >= 0 && anchor < entries.length && (anchor < base.start || anchor >= base.end)) {
+    const base = computeWindowRange(offsets, scrollTop, viewportHeight)
+    if (isNewFullAnchor && (anchor < base.start || anchor >= base.end)) {
       const effectiveHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
-      const visibleCount = Math.max(12, Math.ceil(effectiveHeight / ESTIMATED_ROW_HEIGHT))
-      const start = Math.max(0, anchor - OVERSCAN_ROWS)
-      const end = Math.min(entries.length, anchor + visibleCount + OVERSCAN_ROWS)
-      return {start, end}
+      const targetTop = Math.max(0, offsets[anchor] - Math.floor(effectiveHeight / 2))
+      return computeWindowRange(offsets, targetTop, effectiveHeight)
     }
     return base
-  }, [shouldWindow, entries.length, scrollTop, viewportHeight, isFull, anchor])
+  }, [shouldWindow, offsets, entries.length, scrollTop, viewportHeight, isNewFullAnchor, anchor])
 
-  // Keep scroll state in sync after jumping to an off-window anchor.
-  useEffect(() => {
-    if (!shouldWindow || !isFull || anchor < 0 || anchor >= entries.length) return
-    const base = computeWindowRange(entries.length, scrollTop, viewportHeight)
-    if (anchor < base.start || anchor >= base.end) {
-      const targetTop = Math.max(0, anchor * ESTIMATED_ROW_HEIGHT - Math.floor((viewportHeight || DEFAULT_VIEWPORT_HEIGHT) / 2))
-      setScrollTop(targetTop)
-      if (containerRef.current) {
-        containerRef.current.scrollTop = targetTop
+  // Handle mode/track scroll resets and one-shot anchor recentering in layout
+  // order so returning from search mode centers on the picked anchor rather than
+  // getting overwritten back to 0, while leaving manual scrolling unconstrained.
+  useLayoutEffect(() => {
+    const modeChanged = prevModeRef.current !== mode
+    const totalChanged = prevTotalRef.current !== totalCount
+    prevModeRef.current = mode
+    prevTotalRef.current = totalCount
+
+    if (!isFull) {
+      lastFullAnchorRef.current = -1
+      if (modeChanged || totalChanged) {
+        setScrollTop(0)
+        if (containerRef.current) {
+          containerRef.current.scrollTop = 0
+        }
+      }
+      return
+    }
+
+    const validAnchor = anchor >= 0 && anchor < entries.length
+    const anchorChanged = anchor !== lastFullAnchorRef.current
+    lastFullAnchorRef.current = validAnchor ? anchor : -1
+
+    if (shouldWindow && offsets && validAnchor && anchorChanged) {
+      const currentScrollTop = modeChanged || totalChanged ? 0 : scrollTop
+      const base = computeWindowRange(offsets, currentScrollTop, viewportHeight)
+      if (anchor < base.start || anchor >= base.end) {
+        const effectiveHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
+        const targetTop = Math.max(0, offsets[anchor] - Math.floor(effectiveHeight / 2))
+        setScrollTop(targetTop)
+        if (containerRef.current) {
+          containerRef.current.scrollTop = targetTop
+        }
+        return
       }
     }
-  }, [shouldWindow, isFull, anchor, entries.length, scrollTop, viewportHeight])
+
+    if (modeChanged || totalChanged) {
+      setScrollTop(0)
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0
+      }
+    }
+    // Intentionally omit scrollTop/viewportHeight/offsets from deps so manual
+    // scrolling or row measurement never re-triggers anchor recentering.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, totalCount, isFull, shouldWindow, anchor, entries.length])
+
+  // Measure rendered row heights after layout so variable-height multiline cues
+  // use exact cumulative offsets instead of assuming fixed 44px rows.
+  useLayoutEffect(() => {
+    if (!shouldWindow || !offsets || !containerRef.current) return
+    const container = containerRef.current
+    const rows = container.querySelectorAll('button[data-display-idx]')
+    if (!rows.length) return
+
+    const currentScrollTop = container.scrollTop
+    let changed = false
+    let aboveDelta = 0
+
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i]
+      const displayIdx = Number(row.getAttribute('data-display-idx'))
+      if (!Number.isInteger(displayIdx) || displayIdx < 0 || displayIdx >= entries.length) continue
+      const measured = getMeasuredRowHeight(row)
+      if (measured <= 0) continue
+      const prevHeight = rowHeightsRef.current.get(displayIdx) ?? ESTIMATED_ROW_HEIGHT
+      if (Math.abs(measured - prevHeight) >= 0.5) {
+        rowHeightsRef.current.set(displayIdx, measured)
+        changed = true
+        if (currentScrollTop > 0 && offsets[displayIdx] < currentScrollTop) {
+          aboveDelta += measured - prevHeight
+        }
+      }
+    }
+
+    if (changed) {
+      if (aboveDelta !== 0 && container.scrollTop > 0) {
+        const adjustedTop = Math.max(0, container.scrollTop + aboveDelta)
+        container.scrollTop = adjustedTop
+        setScrollTop(adjustedTop)
+      }
+      setLayoutVersion(v => v + 1)
+    }
+  }, [shouldWindow, offsets, entries.length, windowRange.start, windowRange.end])
 
   const visibleEntries = shouldWindow ? entries.slice(windowRange.start, windowRange.end) : entries
-  const topSpacerHeight = shouldWindow ? windowRange.start * ESTIMATED_ROW_HEIGHT : 0
-  const bottomSpacerHeight = shouldWindow ? Math.max(0, entries.length - windowRange.end) * ESTIMATED_ROW_HEIGHT : 0
+  const topSpacerHeight = shouldWindow && offsets ? offsets[windowRange.start] : 0
+  const bottomSpacerHeight = shouldWindow && offsets ? Math.max(0, offsets[entries.length] - offsets[windowRange.end]) : 0
 
   return (
     <Box sx={{display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1}}>
@@ -206,6 +374,7 @@ export default function SubtitleList({
                   selected={selected}
                   isAnchor={isFull && fullIdx === anchor}
                   isFull={isFull}
+                  displayIdx={displayIdx}
                   fullIdx={fullIdx}
                   onPick={onPick}
                   onClearSearch={onClearSearch}
@@ -226,7 +395,7 @@ export default function SubtitleList({
   )
 }
 
-const SubtitleRow = memo(function SubtitleRow({entry, selected, isAnchor, isFull, fullIdx, onPick, onClearSearch}) {
+const SubtitleRow = memo(function SubtitleRow({entry, selected, isAnchor, isFull, displayIdx, fullIdx, onPick, onClearSearch}) {
   const plainText = entry._plainText ?? stripSubtitleMarkup(entry.text)
   const timestamp = entry._formattedStart ?? millisToDuration(entry.start)
   const className = `cs-focusable cs-sub-row${selected ? ' cs-sub-row--selected' : ''}${isAnchor ? ' cs-sub-row--anchor' : ''}`
@@ -247,6 +416,7 @@ const SubtitleRow = memo(function SubtitleRow({entry, selected, isAnchor, isFull
         }
       }}
       data-idx={fullIdx}
+      data-display-idx={displayIdx}
       aria-pressed={selected}
       aria-label={`Subtitle at ${timestamp}: ${plainText}${selected ? ', selected' : ''}`}
       className={className}
