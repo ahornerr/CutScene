@@ -227,22 +227,31 @@ func TestSearchLibraryPropagatesSystemicDetailFailures(t *testing.T) {
 }
 
 func TestSearchLibraryDetailRefetchBudgetPreservesResolvedResults(t *testing.T) {
+	detailRequests := 0
 	plex := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/hubs/search" {
+			if got := r.URL.Query().Get("X-Plex-Container-Size"); got != fmt.Sprint(maxLibrarySearchCandidates) {
+				t.Errorf("candidate request size = %q, want %d", got, maxLibrarySearchCandidates)
+			}
 			var hubs strings.Builder
 			hubs.WriteString(`{"MediaContainer":{"Hub":[{"Metadata":[`)
-			for i := 1; i <= maxLibrarySearchRefetches+1; i++ {
+			for i := 1; i <= maxLibrarySearchResults+1; i++ {
 				if i > 1 {
 					hubs.WriteString(",")
 				}
 				_, _ = fmt.Fprintf(&hubs, `{"ratingKey":"abbreviated-%d","type":"movie","title":"Movie %d"}`, i, i)
+			}
+			hubs.WriteString(`,{"ratingKey":"late-movie","type":"movie","title":"Late movie","Media":[{"id":3,"Part":[{"id":4,"duration":1000,"key":"/library/parts/4/file"}]}]}`)
+			for i := 1; i <= maxLibrarySearchResults; i++ {
+				_, _ = fmt.Fprintf(&hubs, `,{"ratingKey":"late-show-%d","type":"show","title":"Show %d"}`, i, i)
 			}
 			hubs.WriteString(`]}]}}`)
 			_, _ = io.WriteString(w, hubs.String())
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/library/metadata/abbreviated-") {
+			detailRequests++
 			key := strings.TrimPrefix(r.URL.Path, "/library/metadata/")
 			_, _ = fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"ratingKey":%q,"type":"movie","title":%q,"Media":[{"id":1,"Part":[{"id":2,"duration":1000,"key":"/library/parts/2/file"}]}]}]}}`, key, key)
 			return
@@ -257,11 +266,24 @@ func TestSearchLibraryDetailRefetchBudgetPreservesResolvedResults(t *testing.T) 
 	if err != nil {
 		t.Fatalf("search returned detail-budget error: %v", err)
 	}
-	if len(results) != maxLibrarySearchRefetches {
-		t.Fatalf("resolved results = %d, want %d: %+v", len(results), maxLibrarySearchRefetches, results)
+	if detailRequests != maxLibrarySearchRefetches {
+		t.Fatalf("detail requests = %d, want %d", detailRequests, maxLibrarySearchRefetches)
 	}
-	if results[0].RatingKey != "abbreviated-1" || results[len(results)-1].RatingKey != fmt.Sprintf("abbreviated-%d", maxLibrarySearchRefetches) {
-		t.Fatalf("unexpected resolved result prefix: first=%q last=%q", results[0].RatingKey, results[len(results)-1].RatingKey)
+	if len(results) != maxLibrarySearchResults {
+		t.Fatalf("resolved results = %d, want %d: %+v", len(results), maxLibrarySearchResults, results)
+	}
+	for i := 0; i < maxLibrarySearchRefetches; i++ {
+		if want := fmt.Sprintf("abbreviated-%d", i+1); results[i].RatingKey != want {
+			t.Fatalf("result %d = %q, want %q", i, results[i].RatingKey, want)
+		}
+	}
+	if results[maxLibrarySearchRefetches].RatingKey != "late-movie" {
+		t.Fatalf("late playable result = %+v", results[maxLibrarySearchRefetches])
+	}
+	for i := maxLibrarySearchRefetches + 1; i < len(results); i++ {
+		if want := fmt.Sprintf("late-show-%d", i-maxLibrarySearchRefetches); results[i].RatingKey != want {
+			t.Fatalf("result %d = %q, want %q", i, results[i].RatingKey, want)
+		}
 	}
 }
 

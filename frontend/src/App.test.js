@@ -270,6 +270,8 @@ test('opening a subtitle search hit hydrates its source and applies the hit rang
   await resolveRequest(sourceRequest, {
     ratingKey: 'C', mediaId: 303, partId: 404, type: 'movie', title: 'Plan', duration: 120000,
   });
+  const initialUrl = '/preview/C/00:00:12/00:00:18?mediaId=303&partId=404';
+  expect(screen.getByTestId('react-player')).toHaveAttribute('data-url', initialUrl);
   await resolveRequest(requestFor(pending, url => url === '/streams/C?mediaId=303&partId=404'), [
     {index: 0, type: 'pgs', codec: 'pgs', displayTitle: 'Bitmap'},
     {index: 2, type: 'text', codec: 'srt', displayTitle: 'Matched track'},
@@ -277,6 +279,9 @@ test('opening a subtitle search hit hydrates its source and applies the hit rang
 
   await waitFor(() => expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('/preview/C/00:00:12/00:00:18?mediaId=303&partId=404&subtitle=2'));
+  expect(requestFor(pending, url => url.startsWith('/subtitles/C?subtitle=2'))).toBeDefined();
+  expect([...new Set(mockPlayerUrls.filter(url => url && url.startsWith('/preview/C/')))])
+    .toEqual([initialUrl, `${initialUrl}&subtitle=2`]);
   expect(screen.getByTestId('react-player')).toHaveAttribute('data-playing', 'true');
   expect(screen.getByTestId('react-player')).toHaveAttribute('data-muted', 'true');
   expect(screen.getByRole('button', {name: 'Theater mode'})).toHaveAttribute('aria-pressed', 'true');

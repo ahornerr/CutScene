@@ -251,6 +251,59 @@ func TestStreamIndexLibrarySectionSourcesPaginationCycleTermination(t *testing.T
 	}
 }
 
+func TestStreamIndexLibrarySectionSourcesShortPages(t *testing.T) {
+	for _, earlyEmpty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlyEmpty=%v", earlyEmpty), func(t *testing.T) {
+			var starts []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/identity" {
+					fmt.Fprint(w, `{"MediaContainer":{"machineIdentifier":"pms-short"}}`)
+					return
+				}
+				start := r.URL.Query().Get("X-Plex-Container-Start")
+				starts = append(starts, start)
+				switch start {
+				case "0":
+					fmt.Fprint(w, `{"MediaContainer":{"totalSize":3,"Metadata":[{"ratingKey":"1","type":"movie"}]}}`)
+				case "1":
+					if earlyEmpty {
+						fmt.Fprint(w, `{"MediaContainer":{"offset":1,"Metadata":[]}}`)
+					} else {
+						fmt.Fprint(w, `{"MediaContainer":{"totalSize":3,"offset":1,"Metadata":[{"ratingKey":"2","type":"movie"},{"ratingKey":"3","type":"movie"}]}}`)
+					}
+				default:
+					t.Errorf("unexpected start %q", start)
+				}
+			}))
+			defer server.Close()
+			resolver, err := NewPlexResourceResolver(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resolver.SetTrustedOrigins("pms-short", []string{server.URL})
+			app := &Application{plexResources: resolver, machineIdentifier: "pms-short"}
+			app.config.Plex.Host, app.config.Plex.Token = server.URL, "server-token"
+			ctx := ContextWithPlexAccess(context.Background(), &PlexAccess{baseOrigin: server.URL, secretToken: "user-token", accountToken: "user-token", callerUUID: "owner-test", machineIdentifier: "pms-short"})
+			count := 0
+			err = app.streamIndexLibrarySectionSources(ctx, "user-token", "1", "movie", func(items []components.Metadata) error {
+				count += len(items)
+				return nil
+			})
+			if earlyEmpty {
+				if !errors.Is(err, errPaginationIncomplete) || count != 1 {
+					t.Fatalf("expected incomplete scan after one item, got count=%d err=%v", count, err)
+				}
+			} else if err != nil || count != 3 {
+				t.Fatalf("expected three items, got count=%d err=%v", count, err)
+			}
+			if strings.Join(starts, ",") != "0,1" {
+				t.Fatalf("unexpected page starts: %v", starts)
+			}
+		})
+	}
+}
+
 func TestStreamIndexLibrarySectionSourcesTotalSizeTermination(t *testing.T) {
 	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

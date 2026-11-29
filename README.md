@@ -132,6 +132,20 @@ can find a clip by what was said in it without downloading anything.
 > Subtitle burn-in is opt-in. If you want every clip to be self-describing,
 > select a subtitle track before rendering.
 
+### Subtitle indexing and preview cache
+
+With `semantic_search.enabled` and PostgreSQL configured, **Index library** in
+Subtitle Search runs a background scan of supported English text tracks. Run it
+again after upgrading to backfill full subtitle cues for previously indexed
+tracks; you do not need to reset the search database. This scan is started
+manually.
+
+CutScene reuses stored cues to browse subtitles and preview a clip without
+extracting the full track again. The cache survives a restart, but is bounded
+and may expire or evict tracks. Plex access is still checked, and a scan warms
+the cache for the account that starts it. Bitmap subtitles such as PGS are
+not indexed as text.
+
 ### HTTP render jobs
 
 The examples below assume an authenticated session cookie in `$COOKIE`:

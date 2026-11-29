@@ -124,7 +124,7 @@ func (a *Application) SearchLibrary(ctx context.Context, query string) ([]Librar
 	}
 	values := url.Values{}
 	values.Set("query", query)
-	values.Set("X-Plex-Container-Size", fmt.Sprintf("%d", maxLibrarySearchResults))
+	values.Set("X-Plex-Container-Size", fmt.Sprintf("%d", maxLibrarySearchCandidates))
 	req, err := newPlexRequest(searchCtx, access, http.MethodGet, "/hubs/search?"+values.Encode())
 	if err != nil {
 		return nil, err
@@ -164,7 +164,10 @@ func (a *Application) SearchLibrary(ctx context.Context, query string) ([]Librar
 		if candidate >= maxLibrarySearchCandidates {
 			break
 		}
-		if len(results) >= maxLibrarySearchResults || (item.Type != "movie" && item.Type != "episode" && item.Type != "show") {
+		if len(results) >= maxLibrarySearchResults {
+			break
+		}
+		if item.Type != "movie" && item.Type != "episode" && item.Type != "show" {
 			continue
 		}
 		ratingKey := stringValue(item.RatingKey)
@@ -193,9 +196,8 @@ func (a *Application) SearchLibrary(ctx context.Context, query string) ([]Librar
 			// the caller's PMS token before deciding that the item is not playable.
 			if refetches >= maxLibrarySearchRefetches {
 				// The detail budget is an intentional bound, not an upstream
-				// failure. Preserve the successfully resolved prefix rather than
-				// turning it into an all-or-nothing error response.
-				break
+				// failure. Skip this item but retain later self-contained hits.
+				continue
 			}
 			refetches++
 			selectedItem, sourceErr = a.getMetadataItem(searchCtx, ratingKey, true)

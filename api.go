@@ -1246,7 +1246,19 @@ func (a *API) previewStream(ctx fiber.Ctx) error {
 		} else {
 			cacheMediaID := strconv.FormatInt(visibleMediaID, 10)
 			cachePartID := strconv.FormatInt(previewPart.ID, 10)
-			if entries, ok := a.app.GetCachedSubtitleEntries(operationCtx, ratingKeyStr, cacheMediaID, cachePartID, subtitleIndex); ok {
+			var entries []SubtitleEntry
+			var ok bool
+			if userScoped {
+				entries, ok = a.app.getCachedSubtitleEntriesForResolvedSource(operationCtx, ratingKeyStr, metadataItem, previewMedia, previewPart, subtitleIndex)
+			} else {
+				entries, ok = a.app.GetCachedSubtitleEntries(operationCtx, ratingKeyStr, cacheMediaID, cachePartID, subtitleIndex)
+			}
+			// Legacy previews select a live session rather than an explicit library
+			// source, so they must not consult durable source-scoped cues.
+			if !ok && previewPartIdStr != "" && isSupportedTextSubtitle(source) {
+				entries, ok = a.app.readStoredSubtitleCues(operationCtx, ratingKeyStr, metadataItem, previewMedia, previewPart, subtitleIndex)
+			}
+			if ok {
 				subtitleFile, err = WriteClipSRT(entries, fromMs, toMs, subtitleOffsetMs)
 				if err != nil {
 					if !errors.Is(err, ErrNoUsableSubtitleCues) {
