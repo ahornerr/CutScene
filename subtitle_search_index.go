@@ -145,6 +145,8 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 	result := subtitleSearchIndexResponse{RatingKey: request.RatingKey, MediaID: request.MediaID, PartID: request.PartID, Skipped: []subtitleSearchSkipped{}}
 	changed := make([]subtitleTrackPlan, 0)
 	changedExternal := make([]subtitleTrackPlan, 0)
+	warmOnly := make(map[int]bool)
+	cached := make(map[int][]SubtitleEntry)
 	fingerprints := make(map[int]string)
 	dim := 0
 	if a.subtitleSearch != nil {
@@ -177,6 +179,19 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 			}
 			result.Skipped = append(result.Skipped, subtitleSearchSkipped{plan.PublicIndex, "unchanged subtitle track"})
 			result.UnchangedTracks++
+			if stream.Type == "text" && isEnglishSubtitleStream(stream) {
+				if present, known := a.subtitleCuesPresent(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex); known && !present {
+					warmOnly[plan.PublicIndex] = true
+					if stream.External {
+						changedExternal = append(changedExternal, plan)
+					} else {
+						changed = append(changed, plan)
+					}
+				}
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
+			}
 			continue
 		}
 		if stream.External {
@@ -226,11 +241,39 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 		changed = append(changed, plan)
 	}
 	for _, plan := range changedExternal {
-		token := a.plexSourceToken(ctx, AuthTokenFromContext(ctx) != nil)
-		entries, downloadErr := a.downloadSubtitleWithToken(ctx, plan.Raw.Key, plan.Stream.Codec, token)
+		var entries []SubtitleEntry
+		var downloadErr error
+		// A sidecar can be replaced in place without changing Plex metadata.
+		// Never use browse-cached cues to generate new semantic chunks.
+		subtitle, selectErr := selectSubtitleSource(part.Stream, plan.PublicIndex)
+		if selectErr != nil {
+			downloadErr = selectErr
+		} else if UserFromContext(ctx) != nil && AuthTokenFromContext(ctx) != nil {
+			access, resolver, accessErr := a.callerPlexAccess(ctx, "")
+			if accessErr != nil {
+				downloadErr = accessErr
+			} else {
+				entries, downloadErr = a.downloadSubtitleWithAccess(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), access, resolver)
+			}
+		} else {
+			token := a.plexSourceToken(ctx, AuthTokenFromContext(ctx) != nil)
+			entries, downloadErr = a.downloadSubtitleWithToken(ctx, subtitle.StreamKey, subtitleSourceCodec(subtitle), token)
+		}
+		if downloadErr == nil {
+			a.storeSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex, entries)
+		}
 		if downloadErr != nil {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if warmOnly[plan.PublicIndex] {
+				continue
+			}
 			result.FailedTracks++
 			result.Skipped = append(result.Skipped, subtitleSearchSkipped{plan.PublicIndex, "subtitle download failed"})
+			continue
+		}
+		if warmOnly[plan.PublicIndex] {
 			continue
 		}
 		chunks := chunkSubtitleEntries(entries)
@@ -261,75 +304,124 @@ func (a *Application) indexSubtitleSource(ctx context.Context, request subtitleS
 	if len(changed) == 0 {
 		return result, nil
 	}
-	mediaURL, releaseCapability, urlErr := a.subtitleIndexMediaURL(ctx, part)
-	if urlErr != nil {
-		return result, subtitleItemFailure(urlErr)
-	}
-	cleanCapability := func() {
-		if releaseCapability != nil {
-			releaseCapability()
-			releaseCapability = nil
+	missing := make([]subtitleTrackPlan, 0, len(changed))
+	for _, plan := range changed {
+		if warmOnly[plan.PublicIndex] {
+			missing = append(missing, plan)
+			continue
+		}
+		if entries, found := a.readStoredSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex); found {
+			cached[plan.EmbeddedIndex] = entries
+		} else {
+			missing = append(missing, plan)
 		}
 	}
-	defer cleanCapability()
-	embeddedIndices := make([]int, 0, len(changed))
-	for _, plan := range changed {
-		embeddedIndices = append(embeddedIndices, plan.EmbeddedIndex)
-	}
-	releaseBatch, err := a.acquireSubtitleBulkFFmpeg(ctx)
-	if err != nil {
-		return result, err
-	}
-	entriesByEmbedded, batchErr := ExtractSubtitleTracksBatchContext(ctx, mediaURL, embeddedIndices)
-	releaseBatch()
-	if batchErr != nil && (errors.Is(batchErr, context.Canceled) || errors.Is(batchErr, context.DeadlineExceeded)) {
-		return result, batchErr
-	}
-	if batchErr != nil && ctx.Err() != nil {
-		return result, ctx.Err()
-	}
+	entriesByEmbedded := cached
 	var firstItemErr error
-	if batchErr != nil {
-		entriesByEmbedded = make(map[int][]SubtitleEntry, len(changed))
-		for _, plan := range changed {
-			releaseOne, acquireErr := a.acquireSubtitleBulkFFmpeg(ctx)
-			if acquireErr != nil {
-				if errors.Is(acquireErr, context.Canceled) || errors.Is(acquireErr, context.DeadlineExceeded) {
-					return result, acquireErr
-				}
-				if firstItemErr == nil {
-					firstItemErr = acquireErr
-				}
-				continue
+	if len(missing) > 0 {
+		mediaURL, releaseCapability, urlErr := a.subtitleIndexMediaURL(ctx, part)
+		if urlErr != nil {
+			if ctx.Err() != nil {
+				return result, ctx.Err()
 			}
-			file, extractErr := ExtractSubtitleFullContext(ctx, mediaURL, plan.EmbeddedIndex)
-			releaseOne()
-			if extractErr != nil {
-				if errors.Is(extractErr, context.Canceled) || errors.Is(extractErr, context.DeadlineExceeded) {
-					return result, extractErr
+			for _, plan := range missing {
+				if !warmOnly[plan.PublicIndex] {
+					return result, subtitleItemFailure(urlErr)
 				}
-				if !errors.Is(extractErr, ErrNoUsableSubtitleCues) {
-					if firstItemErr == nil {
-						firstItemErr = extractErr
-					}
-					continue
-				}
-				entriesByEmbedded[plan.EmbeddedIndex] = nil
-				continue
 			}
-			entries, parseErr := ParseSRT(file)
-			_ = os.Remove(file)
-			if parseErr != nil {
-				if firstItemErr == nil {
-					firstItemErr = parseErr
-				}
-				continue
-			}
-			entriesByEmbedded[plan.EmbeddedIndex] = entries
+			missing = nil
 		}
+		cleanCapability := func() {
+			if releaseCapability != nil {
+				releaseCapability()
+				releaseCapability = nil
+			}
+		}
+		defer cleanCapability()
+		embeddedIndices := make([]int, 0, len(missing))
+		for _, plan := range missing {
+			embeddedIndices = append(embeddedIndices, plan.EmbeddedIndex)
+		}
+		if len(missing) > 0 {
+			releaseBatch, err := a.acquireSubtitleBulkFFmpeg(ctx)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					return result, err
+				}
+				for _, plan := range missing {
+					if !warmOnly[plan.PublicIndex] {
+						return result, err
+					}
+				}
+				goto extractionDone
+			}
+			batchEntries, batchErr := ExtractSubtitleTracksBatchContext(ctx, mediaURL, embeddedIndices)
+			releaseBatch()
+			if batchErr != nil && (errors.Is(batchErr, context.Canceled) || errors.Is(batchErr, context.DeadlineExceeded)) {
+				return result, batchErr
+			}
+			if batchErr != nil && ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			if batchErr != nil {
+				batchEntries = make(map[int][]SubtitleEntry, len(missing))
+				for _, plan := range missing {
+					releaseOne, acquireErr := a.acquireSubtitleBulkFFmpeg(ctx)
+					if acquireErr != nil {
+						if ctx.Err() != nil {
+							return result, ctx.Err()
+						}
+						if errors.Is(acquireErr, context.Canceled) || errors.Is(acquireErr, context.DeadlineExceeded) {
+							return result, acquireErr
+						}
+						if firstItemErr == nil && !warmOnly[plan.PublicIndex] {
+							firstItemErr = acquireErr
+						}
+						continue
+					}
+					file, extractErr := ExtractSubtitleFullContext(ctx, mediaURL, plan.EmbeddedIndex)
+					releaseOne()
+					if extractErr != nil {
+						if ctx.Err() != nil {
+							return result, ctx.Err()
+						}
+						if errors.Is(extractErr, context.Canceled) || errors.Is(extractErr, context.DeadlineExceeded) {
+							return result, extractErr
+						}
+						if !errors.Is(extractErr, ErrNoUsableSubtitleCues) {
+							if firstItemErr == nil && !warmOnly[plan.PublicIndex] {
+								firstItemErr = extractErr
+							}
+							continue
+						}
+						batchEntries[plan.EmbeddedIndex] = nil
+						continue
+					}
+					entries, parseErr := ParseSRT(file)
+					_ = os.Remove(file)
+					if parseErr != nil {
+						if firstItemErr == nil && !warmOnly[plan.PublicIndex] {
+							firstItemErr = parseErr
+						}
+						continue
+					}
+					batchEntries[plan.EmbeddedIndex] = entries
+				}
+			}
+			for _, plan := range missing {
+				if entries, ok := batchEntries[plan.EmbeddedIndex]; ok {
+					entriesByEmbedded[plan.EmbeddedIndex] = entries
+					a.storeSubtitleCues(ctx, request.RatingKey, metadata, media, part, plan.PublicIndex, entries)
+				}
+			}
+		}
+	extractionDone:
+		cleanCapability()
 	}
-	cleanCapability()
 	for _, plan := range changed {
+		if warmOnly[plan.PublicIndex] {
+			continue
+		}
 		entries, extracted := entriesByEmbedded[plan.EmbeddedIndex]
 		if !extracted {
 			result.FailedTracks++

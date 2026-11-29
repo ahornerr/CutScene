@@ -707,7 +707,7 @@ func ExtractSubtitleFullContext(ctx context.Context, url string, subtitleIndex i
 		_ = os.Remove(tmpFile)
 		return "", err
 	}
-	if err := validateSubtitleFileForBurn(tmpFile); err != nil {
+	if err := validateSubtitleFileForFullExtraction(tmpFile); err != nil {
 		_ = os.Remove(tmpFile)
 		return "", err
 	}
@@ -792,6 +792,16 @@ func ParseSRT(filename string) ([]SubtitleEntry, error) {
 }
 
 func validateSubtitleFileForBurn(filename string) error {
+	return validateSubtitleFile(filename, false)
+}
+
+// Full extraction feeds the durable subtitle index, so a parse failure must
+// never be interpreted as a successfully extracted empty track.
+func validateSubtitleFileForFullExtraction(filename string) error {
+	return validateSubtitleFile(filename, true)
+}
+
+func validateSubtitleFile(filename string, strict bool) error {
 	info, err := os.Stat(filename)
 	if err != nil {
 		return errors.New("subtitle file is unavailable")
@@ -804,6 +814,9 @@ func validateSubtitleFileForBurn(filename string) error {
 		var ioErr *subtitleSRTWriteError
 		if errors.As(err, &ioErr) {
 			return errors.New("subtitle file is unavailable")
+		}
+		if strict {
+			return fmt.Errorf("parse extracted subtitles: %w", err)
 		}
 		return ErrNoUsableSubtitleCues
 	}

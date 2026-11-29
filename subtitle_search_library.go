@@ -499,7 +499,7 @@ func (a *Application) streamIndexLibrarySectionSources(ctx context.Context, toke
 	if err != nil {
 		return errors.New("caller Plex access is unavailable")
 	}
-	start, previous, pageCount := 0, -1, 0
+	start, previous, pageCount, knownTotal := 0, -1, 0, 0
 	seenPages := make(map[string]bool)
 	typeValue := map[string]string{"movie": "1", "show": "4"}[sectionType]
 	if typeValue == "" {
@@ -552,17 +552,23 @@ func (a *Application) streamIndexLibrarySectionSources(ctx context.Context, toke
 			return errors.New("Plex section response is missing media container")
 		}
 		items := page.MediaContainer.Metadata
+		if page.MediaContainer.TotalSize > knownTotal {
+			knownTotal = page.MediaContainer.TotalSize
+		}
 		if page.MediaContainer.Offset != 0 && page.MediaContainer.Offset != start {
 			return errors.New("Plex section pagination returned an unexpected offset")
 		}
 		if len(items) == 0 {
+			if knownTotal > start {
+				return errPaginationIncomplete
+			}
 			log.Printf("subtitle index-all section finished key=%s type=%s pages=%d (empty page)", key, sectionType, pageCount)
 			return nil
 		}
 		pageKey := stringValue(items[0].RatingKey) + ":" + stringValue(items[len(items)-1].RatingKey)
 		if seenPages[pageKey] {
 			log.Printf("subtitle index-all section detected pagination cycle key=%s type=%s page_key=%s", key, sectionType, pageKey)
-			if page.MediaContainer.TotalSize > 0 && start >= page.MediaContainer.TotalSize {
+			if knownTotal > 0 && start >= knownTotal {
 				return nil
 			}
 			return errPaginationIncomplete
@@ -571,7 +577,7 @@ func (a *Application) streamIndexLibrarySectionSources(ctx context.Context, toke
 		if err := consume(items); err != nil {
 			if errors.Is(err, errStopPagination) {
 				log.Printf("subtitle index-all section stopped key=%s type=%s pages=%d (stop requested)", key, sectionType, pageCount)
-				if page.MediaContainer.TotalSize > 0 && start+len(items) >= page.MediaContainer.TotalSize {
+				if knownTotal > 0 && start+len(items) >= knownTotal {
 					return nil
 				}
 				return errPaginationIncomplete
@@ -581,11 +587,11 @@ func (a *Application) streamIndexLibrarySectionSources(ctx context.Context, toke
 		if pageCount == 1 || pageCount%10 == 0 {
 			log.Printf("subtitle index-all section progress key=%s type=%s pages=%d page_items=%d", key, sectionType, pageCount, len(items))
 		}
-		if len(items) < indexLibraryPageSize {
+		if knownTotal == 0 && len(items) < indexLibraryPageSize {
 			log.Printf("subtitle index-all section finished key=%s type=%s pages=%d (last page len=%d)", key, sectionType, pageCount, len(items))
 			return nil
 		}
-		if page.MediaContainer.TotalSize > 0 && start+len(items) >= page.MediaContainer.TotalSize {
+		if knownTotal > 0 && start+len(items) >= knownTotal {
 			log.Printf("subtitle index-all section reached total size key=%s type=%s total=%d pages=%d", key, sectionType, page.MediaContainer.TotalSize, pageCount)
 			return nil
 		}
@@ -708,7 +714,7 @@ func (a *Application) discoverAndIndexSources(ctx context.Context, job *subtitle
 		workerMu.Unlock()
 		if currentWorkerErr != nil {
 			if a.sharedCorpus {
-				a.abortSharedSubtitleScan(ctx, section.UUID, scanID)
+				a.logAbortSharedSubtitleScan(ctx, section.UUID, scanID)
 			}
 			return currentWorkerErr
 		}
@@ -717,31 +723,24 @@ func (a *Application) discoverAndIndexSources(ctx context.Context, job *subtitle
 				log.Printf("subtitle index-all section ended prematurely key=%s; skipping publication/pruning to protect index", section.Key)
 				hasIncompleteSection = true
 				if a.sharedCorpus {
-					_ = a.abortSharedSubtitleScan(ctx, section.UUID, scanID)
+					a.logAbortSharedSubtitleScan(ctx, section.UUID, scanID)
 				}
 				continue
 			}
 			if a.sharedCorpus {
-				a.abortSharedSubtitleScan(ctx, section.UUID, scanID)
+				a.logAbortSharedSubtitleScan(ctx, section.UUID, scanID)
 			}
 			return pageErr
 		}
 		if a.sharedCorpus {
 			if ctx.Err() != nil {
+				a.logAbortSharedSubtitleScan(ctx, section.UUID, scanID)
 				return ctx.Err()
 			}
 			if a.subtitleSearch != nil && a.subtitleSearch.pool != nil {
-				if _, err := a.subtitleSearch.pool.Exec(ctx, `UPDATE subtitle_shared_sections SET state='ready', ready_at=NOW(), ready=TRUE, ready_scan_id=scan_id WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, section.UUID, scanID); err != nil {
-					return errors.New("could not publish shared subtitle section")
-				}
-				if _, err := a.subtitleSearch.pool.Exec(ctx, `DELETE FROM subtitle_shared_chunks c WHERE c.machine_identifier=$1 AND c.section_uuid=$2 AND c.scan_id=$3 AND NOT EXISTS (SELECT 1 FROM subtitle_shared_sources s WHERE s.machine_identifier=c.machine_identifier AND s.section_uuid=c.section_uuid AND s.scan_id=c.scan_id AND s.rating_key=c.rating_key AND s.media_id=c.media_id AND s.part_id=c.part_id AND s.subtitle_index=c.subtitle_index)`, a.machineIdentifier, section.UUID, scanID); err != nil {
-					return errors.New("could not prune shared subtitle chunks")
-				}
-				if _, err := a.subtitleSearch.pool.Exec(ctx, `DELETE FROM subtitle_shared_chunks WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id <> $3`, a.machineIdentifier, section.UUID, scanID); err != nil {
-					return errors.New("could not prune shared subtitle chunks")
-				}
-				if _, err := a.subtitleSearch.pool.Exec(ctx, `DELETE FROM subtitle_shared_sources WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id <> $3`, a.machineIdentifier, section.UUID, scanID); err != nil {
-					return errors.New("could not prune shared subtitle sources")
+				if err := a.publishSharedSubtitleScan(ctx, section.UUID, scanID); err != nil {
+					a.logAbortSharedSubtitleScan(ctx, section.UUID, scanID)
+					return err
 				}
 			}
 		}
@@ -760,6 +759,33 @@ func (a *Application) discoverAndIndexSources(ctx context.Context, job *subtitle
 	}
 	if hasIncompleteSection {
 		return errPaginationIncomplete
+	}
+	return nil
+}
+
+// The section row lock serializes publication with scan starts and aborts.
+// Workers write progressively before this transaction, preserving search visibility.
+func (a *Application) publishSharedSubtitleScan(ctx context.Context, sectionUUID, scanID string) error {
+	tx, err := a.subtitleSearch.pool.Begin(ctx)
+	if err != nil {
+		return errors.New("could not publish shared subtitle section")
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `UPDATE subtitle_shared_sections SET state='ready', ready_at=NOW(), ready=TRUE, ready_scan_id=scan_id WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID)
+	if err != nil || tag.RowsAffected() != 1 {
+		return errors.New("could not publish shared subtitle section: scan is stale or unavailable")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM subtitle_shared_chunks c WHERE c.machine_identifier=$1 AND c.section_uuid=$2 AND c.scan_id=$3 AND NOT EXISTS (SELECT 1 FROM subtitle_shared_sources s WHERE s.machine_identifier=c.machine_identifier AND s.section_uuid=c.section_uuid AND s.scan_id=c.scan_id AND s.rating_key=c.rating_key AND s.media_id=c.media_id AND s.part_id=c.part_id AND s.subtitle_index=c.subtitle_index)`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+		return errors.New("could not prune shared subtitle chunks")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM subtitle_shared_chunks WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id <> $3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+		return errors.New("could not prune shared subtitle chunks")
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM subtitle_shared_sources WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id <> $3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+		return errors.New("could not prune shared subtitle sources")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return errors.New("could not publish shared subtitle section")
 	}
 	return nil
 }
@@ -785,25 +811,65 @@ func (a *Application) prunePrivateSubtitleSources(ctx context.Context, owner, sc
 	return nil
 }
 
-// abortSharedSubtitleScan removes only the unpublished scan. Previously ready
-// rows are deliberately left untouched, so an item failure cannot publish or
-// prune a partial shared section.
+func (a *Application) logAbortSharedSubtitleScan(ctx context.Context, sectionUUID, scanID string) {
+	if err := a.abortSharedSubtitleScan(ctx, sectionUUID, scanID); err != nil {
+		// Errors returned by abortSharedSubtitleScan are deliberately sanitized.
+		log.Printf("subtitle shared scan cleanup failed: %v", err)
+	}
+}
+
+// abortSharedSubtitleScan first restores visibility, then separately collects
+// the unpublished generation. A blocked delete must not roll back restoration.
 func (a *Application) abortSharedSubtitleScan(ctx context.Context, sectionUUID, scanID string) error {
-	if !a.sharedCorpus || a.subtitleSearch == nil || strings.TrimSpace(sectionUUID) == "" || strings.TrimSpace(scanID) == "" {
+	if !a.sharedCorpus || a.subtitleSearch == nil || a.subtitleSearch.pool == nil || strings.TrimSpace(sectionUUID) == "" || strings.TrimSpace(scanID) == "" {
 		return nil
 	}
-	cleanupCtx := ctx
-	if cleanupCtx == nil || cleanupCtx.Err() != nil {
-		cleanupCtx = context.Background()
-	}
-	if _, err := a.subtitleSearch.pool.Exec(cleanupCtx, `DELETE FROM subtitle_shared_chunks WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := a.subtitleSearch.pool.Begin(cleanupCtx)
+	if err != nil {
 		return errors.New("could not discard shared subtitle scan")
 	}
-	if _, err := a.subtitleSearch.pool.Exec(cleanupCtx, `DELETE FROM subtitle_shared_sources WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
-		return errors.New("could not discard shared subtitle scan")
+	defer tx.Rollback(cleanupCtx)
+	var isReady bool
+	err = tx.QueryRow(cleanupCtx, `SELECT COALESCE(ready_scan_id=$3, FALSE) FROM subtitle_shared_sections WHERE machine_identifier=$1 AND section_uuid=$2 FOR UPDATE`, a.machineIdentifier, sectionUUID, scanID).Scan(&isReady)
+	if err != nil {
+		return errors.New("could not lock shared subtitle section")
 	}
-	if _, err := a.subtitleSearch.pool.Exec(cleanupCtx, `UPDATE subtitle_shared_sections SET state=CASE WHEN ready THEN 'ready' ELSE 'failed' END, scan_id=COALESCE(ready_scan_id, scan_id) WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+	if isReady {
+		return nil
+	}
+	if _, err := tx.Exec(cleanupCtx, `UPDATE subtitle_shared_sections SET state=CASE WHEN ready THEN 'ready' ELSE 'failed' END, scan_id=COALESCE(ready_scan_id, scan_id) WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
 		return errors.New("could not restore shared subtitle section")
+	}
+	if err := tx.Commit(cleanupCtx); err != nil {
+		return errors.New("could not restore shared subtitle section")
+	}
+	// Re-lock and recheck before deletion: another scan may have started or
+	// published between transactions. Never collect an active or ready scan.
+	gcCtx, gcCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer gcCancel()
+	gcTx, err := a.subtitleSearch.pool.Begin(gcCtx)
+	if err != nil {
+		return errors.New("could not collect shared subtitle scan")
+	}
+	defer gcTx.Rollback(gcCtx)
+	var protected bool
+	err = gcTx.QueryRow(gcCtx, `SELECT COALESCE(ready_scan_id=$3, FALSE) OR (scan_id=$3 AND state<>'failed') FROM subtitle_shared_sections WHERE machine_identifier=$1 AND section_uuid=$2 FOR UPDATE`, a.machineIdentifier, sectionUUID, scanID).Scan(&protected)
+	if err != nil {
+		return errors.New("could not lock shared subtitle section for cleanup")
+	}
+	if protected {
+		return nil
+	}
+	if _, err := gcTx.Exec(gcCtx, `DELETE FROM subtitle_shared_chunks WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+		return errors.New("could not collect shared subtitle scan")
+	}
+	if _, err := gcTx.Exec(gcCtx, `DELETE FROM subtitle_shared_sources WHERE machine_identifier=$1 AND section_uuid=$2 AND scan_id=$3`, a.machineIdentifier, sectionUUID, scanID); err != nil {
+		return errors.New("could not collect shared subtitle scan")
+	}
+	if err := gcTx.Commit(gcCtx); err != nil {
+		return errors.New("could not collect shared subtitle scan")
 	}
 	return nil
 }

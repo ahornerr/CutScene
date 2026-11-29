@@ -291,6 +291,7 @@ function App() {
 
   const subtitleListRef = useRef(null)
   const sessionGenerationRef = useRef(0)
+  const streamsSettledGenerationRef = useRef(null)
   const sessionAbortControllerRef = useRef(null)
   const playerReadyRef = useRef(false)
   const skipInitialSubtitlePreviewRef = useRef(false)
@@ -507,7 +508,11 @@ function App() {
     skipInitialSubtitlePreviewRef.current = false
 
     if (selectedSession) {
-      const [initStart, initEnd] = clampToBounds(selectedSession, selectedSession.viewOffset, selectedSession.viewOffset + 60000)
+      const pending = pendingSubtitleRangeRef.current
+      const initialRange = pending && sessionMatchesWorkspace(selectedSession, pending.workspace)
+        ? [pending.startMs, pending.endMs]
+        : [selectedSession.viewOffset, selectedSession.viewOffset + 60000]
+      const [initStart, initEnd] = clampToBounds(selectedSession, ...initialRange)
       const mediaId = selectedSession.Media[0].Part[0].id
       setPlayerError(false)
       setPreviewStale(false)
@@ -535,6 +540,7 @@ function App() {
         .then(streams => {
           if (controller.signal.aborted || sessionGenerationRef.current !== generation) return
           const availableStreams = orderSubtitleStreams(streams)
+          streamsSettledGenerationRef.current = generation
           const pendingSearchSelection = pendingSubtitleRangeRef.current
           const requestedStreamIndex = Number(pendingSearchSelection?.subtitleIndex)
           const selectedStreamIndex = availableStreams.some(stream => stream.index === requestedStreamIndex)
@@ -551,6 +557,7 @@ function App() {
           if (!controller.signal.aborted && !isAbortError(err) && sessionGenerationRef.current === generation) {
             console.log('Could not fetch subtitle streams:', err)
             playerReadyRef.current = true
+            streamsSettledGenerationRef.current = generation
             setStreamsError(err)
             setStreamsLoading(false)
           }
@@ -567,29 +574,6 @@ function App() {
   }, [selectedSession])
 
   useEffect(() => () => cancelScheduledPreviewEdit(), [cancelScheduledPreviewEdit])
-
-  // Apply a subtitle-search range only after its source is the active
-  // workspace. Identity matching prevents a stale pending click from changing
-  // a later workspace, and clearing before state writes makes this one-shot.
-  useEffect(() => {
-    const pending = pendingSubtitleRangeRef.current
-    if (!pending || !selectedSession || !sessionMatchesWorkspace(selectedSession, pending.workspace)) return
-    // Let source stream discovery validate the requested subtitle index before
-    // applying the hit range; otherwise the normal first-track default wins.
-    if (streamsLoading) return
-    pendingSubtitleRangeRef.current = null
-    const [start, end] = clampToBounds(selectedSession, pending.startMs, pending.endMs)
-    const requestedSubtitle = Number(pending.subtitleIndex)
-    const effectiveSubtitle = subtitleStreams.some(stream => stream.index === requestedSubtitle)
-      ? requestedSubtitle
-      : selectedSubtitle
-    setStartPosition(start)
-    setEndPosition(end)
-    setPlayerPosition(start, end, effectiveSubtitle >= 0 ? effectiveSubtitle : -1)
-    setPreviewStale(false)
-    setTrimFlashKey(key => key + 1)
-    setAutoPlayFromSearch(true)
-  }, [clampToBounds, selectedSession, selectedSubtitle, setPlayerPosition, subtitleStreams, streamsLoading, view])
 
   // ---------------------------------------------------------------- subtitle entries fetch
   useEffect(() => {
@@ -637,6 +621,8 @@ function App() {
     if (!selectedSession) return
     if (startPosition == null || endPosition == null) return
     if (!playerReadyRef.current) return
+    const pending = pendingSubtitleRangeRef.current
+    if (pending && sessionMatchesWorkspace(selectedSession, pending.workspace)) return
     if (selectedSubtitle < 0 && skipInitialSubtitlePreviewRef.current) {
       skipInitialSubtitlePreviewRef.current = false
       return
@@ -647,6 +633,26 @@ function App() {
     setControlsChangedSinceJob(true)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSubtitle])
+
+  // Apply the validated search hit after the track auto-preview has had a
+  // chance to observe the pending selection and skip its old range.
+  useEffect(() => {
+    const pending = pendingSubtitleRangeRef.current
+    if (!pending || !selectedSession || !sessionMatchesWorkspace(selectedSession, pending.workspace)) return
+    if (streamsLoading || streamsSettledGenerationRef.current !== sessionGenerationRef.current) return
+    pendingSubtitleRangeRef.current = null
+    const [start, end] = clampToBounds(selectedSession, pending.startMs, pending.endMs)
+    const requestedSubtitle = Number(pending.subtitleIndex)
+    const effectiveSubtitle = subtitleStreams.some(stream => stream.index === requestedSubtitle)
+      ? requestedSubtitle
+      : selectedSubtitle
+    setStartPosition(start)
+    setEndPosition(end)
+    setPlayerPosition(start, end, effectiveSubtitle >= 0 ? effectiveSubtitle : -1)
+    setPreviewStale(false)
+    setTrimFlashKey(key => key + 1)
+    setAutoPlayFromSearch(true)
+  }, [clampToBounds, selectedSession, selectedSubtitle, setPlayerPosition, subtitleStreams, streamsLoading, view])
 
   // ---------------------------------------------------------------- audio mode auto-preview
   // Changing audio mode deliberately refreshes the preview so the user can

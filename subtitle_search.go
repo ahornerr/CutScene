@@ -302,6 +302,19 @@ CREATE TABLE IF NOT EXISTS subtitle_shared_chunks (
 CREATE INDEX IF NOT EXISTS subtitle_shared_chunks_text_idx ON subtitle_shared_chunks USING GIN (text_search);
 CREATE INDEX IF NOT EXISTS subtitle_shared_chunks_embedding_idx ON subtitle_shared_chunks USING hnsw (embedding vector_cosine_ops);
 ALTER TABLE subtitle_shared_sections ADD COLUMN IF NOT EXISTS ready BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS subtitle_cue_cache (
+    machine_identifier TEXT NOT NULL,
+    caller_id TEXT NOT NULL,
+    rating_key TEXT NOT NULL,
+    media_id BIGINT NOT NULL,
+    part_id BIGINT NOT NULL,
+    subtitle_index INTEGER NOT NULL,
+    revision TEXT NOT NULL,
+    cues BYTEA NOT NULL,
+    logical_bytes BIGINT NOT NULL,
+    stored_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (machine_identifier, caller_id, rating_key, media_id, part_id, subtitle_index)
+);
 `, dimensions, dimensions)
 }
 

@@ -30,10 +30,11 @@ import (
 
 // subtitleCache is a bounded FIFO cache for subtitle entries.
 type subtitleCache struct {
-	mu    sync.RWMutex
-	max   int
-	m     map[subtitleCacheEntryKey][]SubtitleEntry
-	order []subtitleCacheEntryKey
+	mu      sync.RWMutex
+	max     int
+	m       map[subtitleCacheEntryKey][]SubtitleEntry
+	order   []subtitleCacheEntryKey
+	expires map[subtitleCacheEntryKey]time.Time
 }
 
 type subtitleCacheEntryKey struct {
@@ -55,7 +56,11 @@ func (c *subtitleCache) get(key subtitleCacheKey) ([]SubtitleEntry, bool) {
 func (c *subtitleCache) getForCaller(key subtitleCacheKey, callerID string) ([]SubtitleEntry, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	entries, ok := c.m[subtitleCacheEntryKey{key: key, callerID: callerID}]
+	entryKey := subtitleCacheEntryKey{key: key, callerID: callerID}
+	entries, ok := c.m[entryKey]
+	if expiry, hasExpiry := c.expires[entryKey]; hasExpiry && time.Now().After(expiry) {
+		return nil, false
+	}
 	if !ok {
 		return nil, false
 	}
@@ -70,6 +75,14 @@ func (c *subtitleCache) set(key subtitleCacheKey, entries []SubtitleEntry) {
 }
 
 func (c *subtitleCache) setForCaller(key subtitleCacheKey, entries []SubtitleEntry, callerID string) {
+	const maxCueBytes = 4 << 20
+	size := 0
+	for _, entry := range entries {
+		size += len(entry.Text) + 64
+		if size > maxCueBytes {
+			return
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// defensive copy
@@ -81,12 +94,17 @@ func (c *subtitleCache) setForCaller(key subtitleCacheKey, entries []SubtitleEnt
 		// FIFO eviction: remove oldest entry
 		oldest := c.order[0]
 		delete(c.m, oldest)
+		delete(c.expires, oldest)
 		c.order = c.order[1:]
 	}
 	if _, exists := c.m[entryKey]; !exists {
 		c.order = append(c.order, entryKey)
 	}
 	c.m[entryKey] = entriesCopy
+	if c.expires == nil {
+		c.expires = make(map[subtitleCacheEntryKey]time.Time)
+	}
+	c.expires[entryKey] = time.Now().Add(30 * time.Minute)
 }
 
 func (c *subtitleCache) len() int {
@@ -1248,17 +1266,28 @@ func (a *Application) GetSubtitleEntriesForSource(ctx context.Context, ratingKey
 	if a.subtitleCache == nil {
 		return nil, errors.New("subtitle cache is unavailable")
 	}
-	cacheKey := subtitleCacheKey{ratingKey: ratingKeyStr, mediaId: part.ID, subtitleIndex: subtitleIndex, sourceRevision: subtitleSourceRevision(metadata, media.ID, part.ID)}
-	if entries, ok := a.subtitleCache.getForCaller(cacheKey, callerID); ok {
-		return entries, nil
-	}
-
 	source, err := selectSubtitleSource(part.Stream, subtitleIndex)
 	if err != nil {
 		return nil, err
 	}
 	if source.PGS {
 		return nil, fmt.Errorf("PGS subtitles cannot be extracted as text")
+	}
+	cacheKey := subtitleCacheKey{ratingKey: ratingKeyStr, mediaId: part.ID, subtitleIndex: subtitleIndex, sourceRevision: subtitleCueRevision(metadata, media, part, subtitleIndex)}
+	cacheable := isSupportedTextSubtitle(source)
+	if cacheable {
+		if entries, ok := a.subtitleCache.getForCaller(cacheKey, callerID); ok {
+			return entries, nil
+		}
+		if entries, ok := a.readStoredSubtitleCues(operationCtx, ratingKeyStr, metadata, media, part, subtitleIndex); ok {
+			return entries, nil
+		}
+	}
+	storeEntries := func(entries []SubtitleEntry) {
+		if cacheable {
+			a.subtitleCache.setForCaller(cacheKey, entries, callerID)
+			a.storeSubtitleCues(operationCtx, ratingKeyStr, metadata, media, part, subtitleIndex, entries)
+		}
 	}
 
 	var entries []SubtitleEntry
@@ -1271,27 +1300,30 @@ func (a *Application) GetSubtitleEntriesForSource(ctx context.Context, ratingKey
 		if err != nil {
 			return nil, fmt.Errorf("could not download external subtitle: %w", err)
 		}
-		a.subtitleCache.setForCaller(cacheKey, entries, callerID)
+		storeEntries(entries)
 		return entries, nil
 	}
 
 	fileURL := ""
 	var releaseCapability func()
 	if AuthTokenFromContext(operationCtx) != nil {
-		access, resolver, accessErr := a.callerPlexAccess(operationCtx, "")
+		access, _, accessErr := a.callerPlexAccess(operationCtx, "")
 		if accessErr != nil {
 			return nil, errors.New("caller Plex access is unavailable")
 		}
-		proxy, proxyErr := a.ensureMediaProxy()
-		if proxyErr != nil {
-			return nil, errors.New("Plex capability proxy is unavailable")
+		if localPath, ok := a.resolveLocalPartFile(part); ok {
+			fileURL = localPath
+		} else {
+			proxy, proxyErr := a.ensureMediaProxy()
+			if proxyErr != nil {
+				return nil, errors.New("Plex capability proxy is unavailable")
+			}
+			fileURL, releaseCapability, err = proxy.Issue(operationCtx, access, part.Key)
+			if err != nil {
+				return nil, err
+			}
+			defer releaseCapability()
 		}
-		_ = resolver
-		fileURL, releaseCapability, err = proxy.Issue(operationCtx, access, part.Key)
-		if err != nil {
-			return nil, err
-		}
-		defer releaseCapability()
 	} else {
 		if localPath, ok := a.resolveLocalPartFile(part); ok {
 			fileURL = localPath
@@ -1312,7 +1344,7 @@ func (a *Application) GetSubtitleEntriesForSource(ctx context.Context, ratingKey
 	if err != nil {
 		if errors.Is(err, ErrNoUsableSubtitleCues) {
 			entries = []SubtitleEntry{}
-			a.subtitleCache.setForCaller(cacheKey, entries, callerID)
+			storeEntries(entries)
 			return entries, nil
 		}
 		return nil, fmt.Errorf("could not extract subtitle: %w", err)
@@ -1324,7 +1356,7 @@ func (a *Application) GetSubtitleEntriesForSource(ctx context.Context, ratingKey
 		return nil, err
 	}
 
-	a.subtitleCache.setForCaller(cacheKey, entries, callerID)
+	storeEntries(entries)
 
 	return entries, nil
 }
@@ -1542,13 +1574,25 @@ func (a *Application) GetCachedSubtitleEntries(ctx context.Context, ratingKeyStr
 	if err != nil || part == nil {
 		return nil, false
 	}
+	return a.getCachedSubtitleEntriesForResolvedSource(ctx, ratingKeyStr, metadata, media, part, subtitleIndex)
+}
+
+// The metadata and source must already have been authorized for this caller.
+func (a *Application) getCachedSubtitleEntriesForResolvedSource(ctx context.Context, ratingKeyStr string, metadata *components.Metadata, media *components.Media, part *components.Part, subtitleIndex int) ([]SubtitleEntry, bool) {
+	if a.subtitleCache == nil || metadata == nil || media == nil || part == nil {
+		return nil, false
+	}
 	callerID, err := subtitleCallerID(ctx)
 	if err != nil {
 		return nil, false
 	}
+	source, err := selectSubtitleSource(part.Stream, subtitleIndex)
+	if err != nil || source.PGS || !isSupportedTextSubtitle(source) {
+		return nil, false
+	}
 	return a.subtitleCache.getForCaller(subtitleCacheKey{
 		ratingKey: ratingKeyStr, mediaId: part.ID, subtitleIndex: subtitleIndex,
-		sourceRevision: subtitleSourceRevision(metadata, media.ID, part.ID),
+		sourceRevision: subtitleCueRevision(metadata, media, part, subtitleIndex),
 	}, callerID)
 }
 

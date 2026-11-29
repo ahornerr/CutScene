@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -190,7 +191,29 @@ func mergeSubtitleSearchCandidates(candidates []subtitleSearchCandidate) []subti
 		right := subtitleSearchIdentityForCandidate(merged[j])
 		return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d|%d", left.MachineIdentifier, left.SectionUUID, left.RatingKey, left.MediaID, left.PartID, left.SubtitleIndex, left.StartMs, left.EndMs) < fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d|%d", right.MachineIdentifier, right.SectionUUID, right.RatingKey, right.MediaID, right.PartID, right.SubtitleIndex, right.StartMs, right.EndMs)
 	})
-	return merged
+	// Deduplicate before interleaving so lexical duplicates do not consume
+	// semantic slots and hide later semantic-only candidates.
+	ordered := make([]subtitleSearchCandidate, 0, len(merged))
+	var phrase, semantic []subtitleSearchCandidate
+	for _, candidate := range merged {
+		switch candidate.Tier {
+		case 0:
+			ordered = append(ordered, candidate)
+		case 1:
+			phrase = append(phrase, candidate)
+		default:
+			semantic = append(semantic, candidate)
+		}
+	}
+	for i := 0; i < len(phrase) || i < len(semantic); i++ {
+		if i < len(phrase) {
+			ordered = append(ordered, phrase[i])
+		}
+		if i < len(semantic) {
+			ordered = append(ordered, semantic[i])
+		}
+	}
+	return ordered
 }
 
 func diversifyHybridSubtitleSearchCandidates(candidates []subtitleSearchCandidate, limit int) []subtitleSearchCandidate {
@@ -227,7 +250,8 @@ func diversifyHybridSubtitleSearchCandidates(candidates []subtitleSearchCandidat
 		return true
 	}
 
-	// The merged pool is tier/rank ordered. Walk each tier in that order and
+	// The merged pool protects literals and interleaves the other channels. Walk
+	// it in that order and
 	// keep scanning after a quota rejection so a later title can fill the slot.
 	for _, candidate := range candidates {
 		if candidate.Tier != 0 {
@@ -238,15 +262,13 @@ func diversifyHybridSubtitleSearchCandidates(candidates []subtitleSearchCandidat
 			return result
 		}
 	}
-	for tier := 1; tier <= 2 && len(result) < limit; tier++ {
-		for _, candidate := range candidates {
-			if candidate.Tier != tier {
-				continue
-			}
-			selectCandidate(candidate, remainderSources, remainderTitles, remainderSourceQuota, remainderTitleQuota)
-			if len(result) >= limit {
-				return result
-			}
+	for _, candidate := range candidates {
+		if candidate.Tier == 0 {
+			continue
+		}
+		selectCandidate(candidate, remainderSources, remainderTitles, remainderSourceQuota, remainderTitleQuota)
+		if len(result) >= limit {
+			return result
 		}
 	}
 	return result
@@ -542,17 +564,26 @@ func (a *Application) searchSubtitleIndex(ctx context.Context, query string) ([]
 		return nil, err
 	}
 	embeddings, err := a.subtitleSearch.embeddings.embed(ctx, []string{a.subtitleSearch.queryInput(trimmedQuery)})
-	if err != nil {
-		return nil, err
+	embeddingErr := err
+	if embeddingErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		log.Printf("subtitle search embedding failed; attempting lexical fallback")
 	}
-	if err := load(`SELECT rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, 1-(embedding <=> $1) AS score FROM subtitle_chunks WHERE owner_uuid=$2 ORDER BY embedding <=> $1 LIMIT $3`, []any{pgvector.NewVector(embeddings[0]), owner, maxSubtitleSemanticCandidates}, 2); err != nil {
-		return nil, err
+	if embeddingErr == nil {
+		if err := load(`SELECT rating_key, media_id, part_id, subtitle_index, title, show_title, season, episode, year, start_ms, end_ms, text, 1-(embedding <=> $1) AS score FROM subtitle_chunks WHERE owner_uuid=$2 ORDER BY embedding <=> $1 LIMIT $3`, []any{pgvector.NewVector(embeddings[0]), owner, maxSubtitleSemanticCandidates}, 2); err != nil {
+			return nil, err
+		}
 	}
 	merged := mergeSubtitleSearchCandidates(candidates)
 	result := diversifyHybridSubtitleSearchCandidates(merged, 50)
 	hits := make([]subtitleSearchHit, 0, len(result))
 	for _, candidate := range result {
 		hits = append(hits, candidate.Hit)
+	}
+	if len(hits) == 0 && embeddingErr != nil {
+		return nil, embeddingErr
 	}
 	return hits, nil
 }
@@ -624,17 +655,23 @@ func (a *Application) searchSharedSubtitleIndex(ctx context.Context, query strin
 		return nil, err
 	}
 	embeddings, err := a.subtitleSearch.embeddings.embed(ctx, []string{a.subtitleSearch.queryInput(trimmedQuery)})
-	if err != nil {
-		return nil, err
+	embeddingErr := err
+	if embeddingErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		log.Printf("shared subtitle search embedding failed; attempting lexical fallback")
 	}
 	// This first corpus query is intentionally limited to source identity and
 	// relevance data.  Subtitle text is fetched only after the caller checks
 	// below have completed successfully.
-	semantic, err := retrieveSharedSemanticCandidates(ctx, a.subtitleSearch.pool, pgvector.NewVector(embeddings[0]), a.machineIdentifier, uuidKeys)
-	if err != nil {
-		return nil, errors.New("could not search subtitle index")
+	if embeddingErr == nil {
+		semantic, err := retrieveSharedSemanticCandidates(ctx, a.subtitleSearch.pool, pgvector.NewVector(embeddings[0]), a.machineIdentifier, uuidKeys)
+		if err != nil {
+			return nil, errors.New("could not search subtitle index")
+		}
+		candidates = append(candidates, semantic...)
 	}
-	candidates = append(candidates, semantic...)
 	mergedRaw := make([]subtitleSearchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		mergedRaw = append(mergedRaw, subtitleSearchCandidate{Shared: candidate, IsShared: true, Tier: candidate.Tier, Rank: candidate.Rank})
@@ -663,6 +700,9 @@ func (a *Application) searchSharedSubtitleIndex(ctx context.Context, query strin
 	hits := make([]subtitleSearchHit, 0, len(resultCandidates))
 	for _, candidate := range resultCandidates {
 		hits = append(hits, candidate.Hit)
+	}
+	if len(hits) == 0 && embeddingErr != nil {
+		return nil, embeddingErr
 	}
 	return hits, nil
 }
