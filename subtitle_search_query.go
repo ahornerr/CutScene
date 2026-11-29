@@ -13,8 +13,93 @@ import (
 	"unicode"
 
 	pgx "github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
 )
+
+const sharedSemanticQuery = `WITH nearest AS MATERIALIZED (
+ SELECT machine_identifier, section_uuid, section_key, scan_id, rating_key, media_id,
+        part_id, subtitle_index, start_ms, end_ms, embedding <=> $1 AS distance
+ FROM subtitle_shared_chunks
+ WHERE machine_identifier=$2 AND section_uuid=ANY($3)
+ ORDER BY embedding <=> $1 LIMIT $4
+)
+SELECT c.machine_identifier, c.section_uuid, c.section_key, c.scan_id, s.section_type,
+       c.rating_key, c.media_id, c.part_id, c.subtitle_index, c.start_ms, c.end_ms, 1-c.distance AS score
+FROM nearest c JOIN subtitle_shared_sections s ON s.machine_identifier=c.machine_identifier
+ AND s.section_uuid=c.section_uuid AND s.state<>'failed'
+ AND (c.scan_id=s.scan_id OR (s.ready_scan_id IS NOT NULL AND c.scan_id=s.ready_scan_id
+ AND NOT EXISTS (SELECT 1 FROM subtitle_shared_chunks n WHERE n.machine_identifier=c.machine_identifier
+ AND n.section_uuid=c.section_uuid AND n.scan_id=s.scan_id AND n.rating_key=c.rating_key
+ AND n.media_id=c.media_id AND n.part_id=c.part_id AND n.subtitle_index=c.subtitle_index)))
+WHERE EXISTS (SELECT 1 FROM subtitle_shared_sources v WHERE v.machine_identifier=c.machine_identifier
+ AND v.section_uuid=c.section_uuid AND v.scan_id=c.scan_id AND v.rating_key=c.rating_key
+ AND v.media_id=c.media_id AND v.part_id=c.part_id AND v.subtitle_index=c.subtitle_index AND v.chunk_count > 0)
+ORDER BY c.distance LIMIT $5`
+
+// Bounded retries compensate for stale/replaced sources without an exact-scan
+// fallback. Approximate search can still return fewer results, especially when
+// the selected machine/sections are a small fraction of the global index.
+func retrieveSharedSemanticCandidates(ctx context.Context, pool *pgxpool.Pool, vector pgvector.Vector, machine string, sections []string) ([]sharedSubtitleCandidate, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.Background())
+	var version string
+	if err = tx.QueryRow(ctx, `SELECT extversion FROM pg_extension WHERE extname='vector'`).Scan(&version); err != nil {
+		return nil, err
+	}
+	var major, minor int
+	if _, err = fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
+		return nil, fmt.Errorf("invalid pgvector version: %w", err)
+	}
+	// iterative_scan was introduced in pgvector 0.8. Do not probe unknown
+	// custom GUCs: PostgreSQL accepts placeholders for unsupported settings.
+	iterative := major > 0 || minor >= 8
+	if iterative {
+		if _, err = tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'strict_order'`); err != nil {
+			return nil, err
+		}
+	}
+	efSearch := "1000"
+	if iterative {
+		// Iteration can expand the pool without paying for 1000 neighbors up front.
+		efSearch = "100"
+	}
+	if _, err = tx.Exec(ctx, `SELECT set_config('hnsw.ef_search', $1, true)`, efSearch); err != nil {
+		return nil, err
+	}
+	var result []sharedSubtitleCandidate
+	for limit := 800; ; limit *= 2 {
+		rows, queryErr := tx.Query(ctx, sharedSemanticQuery, vector, machine, sections, limit, maxSharedSubtitleCandidates)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		result = nil
+		for rows.Next() {
+			candidate, scanErr := scanSharedSubtitleCandidate(rows.Scan)
+			if scanErr != nil {
+				rows.Close()
+				return nil, scanErr
+			}
+			candidate.Tier, candidate.Rank = 2, len(result)
+			result = append(result, candidate)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if len(result) >= maxSharedSubtitleCandidates || limit >= 3200 {
+			break
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
 // Subtitle search queries.
 //
@@ -545,9 +630,11 @@ func (a *Application) searchSharedSubtitleIndex(ctx context.Context, query strin
 	// This first corpus query is intentionally limited to source identity and
 	// relevance data.  Subtitle text is fetched only after the caller checks
 	// below have completed successfully.
-	if err := load(`SELECT c.machine_identifier, c.section_uuid, c.section_key, c.scan_id, s.section_type, c.rating_key, c.media_id, c.part_id, c.subtitle_index, c.start_ms, c.end_ms, 1-(c.embedding <=> $1) AS score `+sharedChunksJoin+` WHERE c.machine_identifier=$2 AND c.section_uuid=ANY($3) AND EXISTS (SELECT 1 FROM subtitle_shared_sources v WHERE v.machine_identifier=c.machine_identifier AND v.section_uuid=c.section_uuid AND v.scan_id=c.scan_id AND v.rating_key=c.rating_key AND v.media_id=c.media_id AND v.part_id=c.part_id AND v.subtitle_index=c.subtitle_index AND v.chunk_count > 0) ORDER BY c.embedding <=> $1 LIMIT $4`, []any{pgvector.NewVector(embeddings[0]), a.machineIdentifier, uuidKeys, maxSharedSubtitleCandidates}, 2); err != nil {
-		return nil, err
+	semantic, err := retrieveSharedSemanticCandidates(ctx, a.subtitleSearch.pool, pgvector.NewVector(embeddings[0]), a.machineIdentifier, uuidKeys)
+	if err != nil {
+		return nil, errors.New("could not search subtitle index")
 	}
+	candidates = append(candidates, semantic...)
 	mergedRaw := make([]subtitleSearchCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
 		mergedRaw = append(mergedRaw, subtitleSearchCandidate{Shared: candidate, IsShared: true, Tier: candidate.Tier, Rank: candidate.Rank})
