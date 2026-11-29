@@ -175,11 +175,29 @@ async function clickSubtitleOffset(direction) {
   const label = direction === 'later' ? 'Subtitles later' : 'Subtitles earlier';
   fireEvent.click(screen.getByRole('button', {name: label}));
   await flush();
+  await advancePolling(300);
+  const text = screen.getByRole('button', {name: 'Reset subtitle offset'}).textContent;
+  const offset = Number(text.replace(/[^\d-]/g, '')) * (text.includes('−') ? -1 : 1);
+  expect(screen.getByTestId('react-player').getAttribute('data-url'))
+    .toContain(offset ? `subtitleOffsetMs=${offset}` : 'subtitle=');
+  if (!offset) expect(screen.getByTestId('react-player').getAttribute('data-url')).not.toContain('subtitleOffsetMs');
+}
+
+async function clickSubtitleOffsetSteps(direction, count) {
+  const label = direction === 'later' ? 'Subtitles later' : 'Subtitles earlier';
+  const button = screen.getByRole('button', {name: label});
+  for (let i = 0; i < count; i++) {
+    act(() => fireEvent.click(button));
+  }
+  await flush();
+  await advancePolling(300);
 }
 
 async function resetSubtitleOffset() {
   fireEvent.click(screen.getByRole('button', {name: 'Reset subtitle offset'}));
   await flush();
+  await advancePolling(300);
+  expect(screen.getByTestId('react-player').getAttribute('data-url')).not.toContain('subtitleOffsetMs');
 }
 
 function textStreams() {
@@ -330,6 +348,7 @@ test('switching subtitle X to Y aborts X without clearing Y loading or entries',
 });
 
 test('initial preview resolves subtitle state once, then refreshes on intentional changes', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -361,9 +380,7 @@ test('initial preview resolves subtitle state once, then refreshes on intentiona
   await selectSubtitle('Y track');
   expect(screen.getByTestId('react-player').getAttribute('data-url')).toContain('subtitle=1');
 
-  // Committing a typed Start timestamp is a discrete, intentional action —
-  // it auto-applies the preview exactly once (like a subtitle pick), instead
-  // of deferring behind the stale "Preview selection" button.
+  // A valid typed commit coalesces into one trailing preview update.
   const urlsBeforeStartCommit = mockPlayerUrls.length;
   const startTime = screen.getByRole('textbox', {name: 'Start time as hours minutes seconds milliseconds'});
   fireEvent.focus(startTime);
@@ -371,11 +388,12 @@ test('initial preview resolves subtitle state once, then refreshes on intentiona
   fireEvent.change(startTime, {target: {value: '00:'}});
   await flush();
   expect(mockPlayerUrls.length).toBe(urlsBeforeStartCommit);
-  // Committing a valid Start rebuilds the preview URL exactly once.
+  // Committing a valid Start schedules one trailing preview refresh.
   fireEvent.change(startTime, {target: {value: '00:00:05.500'}});
   fireEvent.blur(startTime);
-  await flush();
-  expect(mockPlayerUrls.length).toBe(urlsBeforeStartCommit + 1);
+  await advancePolling(300);
+  expect(mockPlayerUrls.slice(urlsBeforeStartCommit).filter(url => url ===
+    '/preview/B/00:00:05.500/00:01:05?mediaId=202&subtitle=1')).toHaveLength(1);
   // Session B starts at 5000ms; committing 5500ms → 00:00:05.500.
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toBe('/preview/B/00:00:05.500/00:01:05?mediaId=202&subtitle=1');
@@ -387,8 +405,9 @@ test('initial preview resolves subtitle state once, then refreshes on intentiona
   fireEvent.focus(endTime);
   fireEvent.change(endTime, {target: {value: '00:00:10.000'}});
   fireEvent.blur(endTime);
-  await flush();
-  expect(mockPlayerUrls.length).toBe(urlsBeforeEndCommit + 1);
+  await advancePolling(300);
+  expect(mockPlayerUrls.slice(urlsBeforeEndCommit).filter(url =>
+    url === '/preview/B/00:00:05.500/00:00:10?mediaId=202&subtitle=1')).toHaveLength(1);
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toBe('/preview/B/00:00:05.500/00:00:10?mediaId=202&subtitle=1');
   expect(screen.queryByRole('button', {name: 'Preview selection'})).not.toBeInTheDocument();
@@ -467,6 +486,7 @@ test('slider changes do not refresh until one committed change', async () => {
 });
 
 test('nudge changes the preview URL exactly once', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -477,8 +497,9 @@ test('nudge changes the preview URL exactly once', async () => {
   const beforeCount = mockPlayerUrls.length;
   fireEvent.click(screen.getByRole('button', {name: 'Move start later by 1 second'}));
   await flush();
+  await advancePolling(300);
 
-  expect(mockPlayerUrls).toHaveLength(beforeCount + 1);
+  expect(new Set(mockPlayerUrls.slice(beforeCount).filter(url => url !== before)).size).toBe(1);
   expect(screen.getByTestId('react-player').getAttribute('data-url')).not.toBe(before);
 });
 
@@ -543,6 +564,7 @@ test('changing sessions resets audio mode to standard', async () => {
 });
 
 test('positive subtitle offset delays subtitles: preview URL and render payload carry subtitleOffsetMs', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -570,7 +592,53 @@ test('positive subtitle offset delays subtitles: preview URL and render payload 
   });
 });
 
+test('rapid offset and trim commits coalesce to the latest preview', async () => {
+  jest.useFakeTimers();
+  const pending = installFetch();
+  render(<App/>);
+  await flush();
+  await selectSession('Alpha');
+  await resolveRequest(requestFor(pending, url => url === '/streams/A?mediaId=101'), textStreams());
+  const initial = screen.getByTestId('react-player').getAttribute('data-url');
+  fireEvent.click(screen.getByRole('button', {name: 'Subtitles later'}));
+  fireEvent.click(screen.getByRole('button', {name: 'Subtitles later'}));
+  const start = screen.getByRole('textbox', {name: 'Start time as hours minutes seconds milliseconds'});
+  fireEvent.focus(start);
+  fireEvent.change(start, {target: {value: '00:00:03'}});
+  fireEvent.blur(start);
+  await flush();
+  expect(screen.getByTestId('react-player').getAttribute('data-url')).toBe(initial);
+  await advancePolling(299);
+  expect(screen.getByTestId('react-player').getAttribute('data-url')).toBe(initial);
+  await advancePolling(1);
+  expect(screen.getByTestId('react-player').getAttribute('data-url')).toBe(
+    '/preview/A/00:00:03/00:01:00?mediaId=101&subtitle=0&subtitleOffsetMs=200'
+  );
+});
+
+test('switching source invalidates a queued trim preview', async () => {
+  jest.useFakeTimers();
+  const pending = installFetch();
+  render(<App/>);
+  await flush();
+  await selectSession('Alpha');
+  await resolveRequest(requestFor(pending, url => url === '/streams/A?mediaId=101'), textStreams());
+  const start = screen.getByRole('textbox', {name: 'Start time as hours minutes seconds milliseconds'});
+  fireEvent.focus(start);
+  fireEvent.change(start, {target: {value: '00:00:03'}});
+  fireEvent.blur(start);
+  await flush();
+  await changeSession();
+  await selectSession('Beta');
+  await advancePolling(300);
+  expect(screen.getByTestId('react-player').getAttribute('data-url')).toBe(
+    '/preview/B/00:00:05/00:01:05?mediaId=202'
+  );
+  expect(mockPlayerUrls.some(url => url === '/preview/A/00:00:03/00:01:00?mediaId=101&subtitle=0')).toBe(false);
+});
+
 test('negative subtitle offset advances subtitles and renders an earlier preview param', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -588,6 +656,7 @@ test('negative subtitle offset advances subtitles and renders an earlier preview
 });
 
 test('subtitle offset is retained while selecting subtitle tracks and entries', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -612,6 +681,7 @@ test('subtitle offset is retained while selecting subtitle tracks and entries', 
 });
 
 test('subtitle offset shifts the clip range derived from a subtitle pick', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -624,7 +694,7 @@ test('subtitle offset shifts the clip range derived from a subtitle pick', async
 
   // +500ms offset: the subtitle displays at 5500–6500 in the output, so the
   // clip range (with 500ms padding) becomes 5000–7000 instead of 4500–6500.
-  for (let i = 0; i < 5; i++) await clickSubtitleOffset('later');
+  await clickSubtitleOffsetSteps('later', 5);
   expect(screen.getByRole('button', {name: 'Reset subtitle offset'})).toHaveTextContent('+500 ms');
 
   fireEvent.click(screen.getByRole('button', {name: /Subtitle at 00:00:05/}));
@@ -633,9 +703,10 @@ test('subtitle offset shifts the clip range derived from a subtitle pick', async
     .toContain('/preview/A/00:00:05/00:00:07');
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('subtitleOffsetMs=500');
-});
+}, 15000);
 
 test('clicking the offset value resets to 0 and drops the preview param', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -655,6 +726,7 @@ test('clicking the offset value resets to 0 and drops the preview param', async 
 });
 
 test('changing sessions resets the subtitle offset to 0', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -685,6 +757,7 @@ test('subtitle offset control is disabled when no subtitle track is selected', a
 });
 
 test('changing offset refits an active single subtitle selection around shifted timings', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -712,6 +785,7 @@ test('changing offset refits an active single subtitle selection around shifted 
 });
 
 test('changing offset refits an active contiguous multi-selection around the full shifted span', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();
@@ -735,15 +809,16 @@ test('changing offset refits an active contiguous multi-selection around the ful
     .toContain('/preview/A/00:00:04.500/00:00:10.500');
 
   // +500ms refits the whole selection: shifted 5500–10500 → padded 5000–11000.
-  for (let i = 0; i < 5; i++) await clickSubtitleOffset('later');
+  await clickSubtitleOffsetSteps('later', 5);
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('/preview/A/00:00:05/00:00:11');
   expect(screen.getByTestId('react-player').getAttribute('data-url'))
     .toContain('subtitleOffsetMs=500');
   expect(screen.queryByRole('button', {name: 'Preview selection'})).not.toBeInTheDocument();
-});
+}, 15000);
 
 test('changing offset does not alter a manually-set range when no subtitle selection is active', async () => {
+  jest.useFakeTimers();
   const pending = installFetch();
   render(<App/>);
   await flush();

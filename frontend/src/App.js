@@ -83,6 +83,7 @@ const POLL_INTERVAL_MS = 2000
 const SESSION_REFRESH_INTERVAL_MS = 10000
 const MAX_NETWORK_RETRIES = 5
 const EXPIRY_TICK_MS = 1000
+const PREVIEW_EDIT_DEBOUNCE_MS = 300
 
 function viewFromHash(hash) {
   if (!hash || hash === '#' || hash === '#/') return {name: 'home'}
@@ -311,6 +312,8 @@ function App() {
   // subtitle moment through source hydration without polluting history.
   const pendingSubtitleRangeRef = useRef(null)
   const searchPlaybackWorkspaceRef = useRef(null)
+  const previewEditTimeoutRef = useRef(null)
+  const previewEditGenerationRef = useRef(0)
 
   // ---------------------------------------------------------------- render-job cleanup
   const stopPolling = useCallback(() => {
@@ -455,7 +458,17 @@ function App() {
   }, [stopSessionRefresh])
 
   // ---------------------------------------------------------------- player URL builder
+  const cancelScheduledPreviewEdit = useCallback(() => {
+    previewEditGenerationRef.current += 1
+    if (previewEditTimeoutRef.current !== null) {
+      clearTimeout(previewEditTimeoutRef.current)
+      previewEditTimeoutRef.current = null
+    }
+  }, [])
+
   const setPlayerPosition = useCallback((start, end, subtitleOverride = selectedSubtitle, audioModeOverride = audioMode, offsetOverride = subtitleOffsetMs) => {
+    // Any immediate preview supersedes a queued trim/offset refresh.
+    cancelScheduledPreviewEdit()
     const subtitleIndex = subtitleOverride
     const subtitleParam = subtitleIndex >= 0 ? `&subtitle=${subtitleIndex}` : ''
     const audioModeParam = audioModeOverride && audioModeOverride !== AUDIO_MODES.STANDARD
@@ -469,10 +482,21 @@ function App() {
       `/preview/${selectedSession.ratingKey}/${millisToDuration(start)}/${millisToDuration(end)}` +
       `?mediaId=${selectedSession.Media[0].Part[0].id}${partIdParam(selectedSession)}${subtitleParam}${audioModeParam}${offsetParam}`
     )
-  }, [selectedSession, selectedSubtitle, audioMode, subtitleOffsetMs])
+  }, [selectedSession, selectedSubtitle, audioMode, subtitleOffsetMs, cancelScheduledPreviewEdit])
+
+  const schedulePreviewEdit = useCallback((session, start, end) => {
+    cancelScheduledPreviewEdit()
+    const generation = previewEditGenerationRef.current
+    previewEditTimeoutRef.current = setTimeout(() => {
+      previewEditTimeoutRef.current = null
+      if (generation !== previewEditGenerationRef.current || selectedSessionRef.current !== session) return
+      setPlayerPosition(start, end)
+    }, PREVIEW_EDIT_DEBOUNCE_MS)
+  }, [cancelScheduledPreviewEdit, setPlayerPosition])
 
   // ---------------------------------------------------------------- session change → streams
   useEffect(() => {
+    cancelScheduledPreviewEdit()
     const generation = sessionGenerationRef.current + 1
     sessionGenerationRef.current = generation
     sessionAbortControllerRef.current?.abort()
@@ -541,6 +565,8 @@ function App() {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSession])
+
+  useEffect(() => () => cancelScheduledPreviewEdit(), [cancelScheduledPreviewEdit])
 
   // Apply a subtitle-search range only after its source is the active
   // workspace. Identity matching prevents a stale pending click from changing
@@ -712,45 +738,42 @@ function App() {
       const [newStart, newEnd] = refit
       setStartPosition(newStart)
       setEndPosition(newEnd)
-      setPlayerPosition(newStart, newEnd)
+      schedulePreviewEdit(selectedSession, newStart, newEnd)
       flashTrim()
       setPreviewStale(false)
       setControlsChangedSinceJob(true)
       return
     }
-    setPlayerPosition(startPosition, endPosition)
+    schedulePreviewEdit(selectedSession, startPosition, endPosition)
     setPreviewStale(false)
     setControlsChangedSinceJob(true)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subtitleOffsetMs])
 
   // ---------------------------------------------------------------- bound setters (clamp to duration only)
-  // A typed timestamp commit is a single discrete, intentional action — like
-  // picking a subtitle or changing audio mode — so it auto-applies the preview
-  // exactly once. The slider drag stays deferred behind the stale button
-  // because it's continuous. BoundField.commit only calls onTimeChange for a
-  // valid parse + gap, so intermediate invalid text never reaches here.
+  // Committed trim edits use a trailing preview refresh; draft slider movement
+  // remains local until the existing range commit event fires.
   const setBoundedStartPosition = useCallback((newValue) => {
     const duration = selectedSession?.duration ?? Infinity
     const clamped = Math.max(0, Math.min(newValue, duration))
     if (clamped <= endPosition - MIN_GAP_MS) {
       setStartPosition(clamped)
-      setPlayerPosition(clamped, endPosition)
+      schedulePreviewEdit(selectedSession, clamped, endPosition)
       setPreviewStale(false)
       setControlsChangedSinceJob(true)
     }
-  }, [endPosition, selectedSession, setPlayerPosition])
+  }, [endPosition, selectedSession, schedulePreviewEdit])
 
   const setBoundedEndPosition = useCallback((newValue) => {
     const duration = selectedSession?.duration ?? Infinity
     const clamped = Math.max(0, Math.min(newValue, duration))
     if (clamped >= startPosition + MIN_GAP_MS) {
       setEndPosition(clamped)
-      setPlayerPosition(startPosition, clamped)
+      schedulePreviewEdit(selectedSession, startPosition, clamped)
       setPreviewStale(false)
       setControlsChangedSinceJob(true)
     }
-  }, [startPosition, selectedSession, setPlayerPosition])
+  }, [startPosition, selectedSession, schedulePreviewEdit])
 
   const handleRangeChange = useCallback((s, e) => {
     const duration = selectedSession?.duration ?? Infinity
@@ -759,10 +782,10 @@ function App() {
     if (ce - cs < MIN_GAP_MS) return
     setStartPosition(cs)
     setEndPosition(ce)
-    setPlayerPosition(cs, ce)
+    schedulePreviewEdit(selectedSession, cs, ce)
     setPreviewStale(false)
     setControlsChangedSinceJob(true)
-  }, [selectedSession, setPlayerPosition])
+  }, [selectedSession, schedulePreviewEdit])
 
   // ---------------------------------------------------------------- subtitle pick (clamp to duration)
   // Subtitle timings are shifted by `subtitleOffsetMs` before deriving the clip
@@ -1065,6 +1088,7 @@ function App() {
     // Blocked during active jobs — all session-change affordances are
     // disabled so a successful download cannot disappear.
     if (jobIsActive) return
+    cancelScheduledPreviewEdit()
     sessionAbortControllerRef.current?.abort()
     sessionGenerationRef.current += 1
     stopPolling()
@@ -1097,9 +1121,10 @@ function App() {
     setAutoPlayFromSearch(false)
     setTrimFlashKey(0)
     navigateTo({name: 'home'})
-  }, [jobIsActive, navigateTo, stopPolling, stopSessionRefresh])
+  }, [jobIsActive, navigateTo, stopPolling, stopSessionRefresh, cancelScheduledPreviewEdit])
 
   const handleSelectSession = useCallback((session) => {
+    cancelScheduledPreviewEdit()
     const workspaceView = workspaceViewForSession(session)
     if (!workspaceView) {
       console.warn('Rejected active session without a canonical workspace identity:', session)
@@ -1112,7 +1137,7 @@ function App() {
     setSubtitlesError(null)
     setSelectedSession(session)
     navigateTo(workspaceView)
-  }, [navigateTo, stopSessionRefresh])
+  }, [navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
 
 // Library result selection — normalize the backend LibrarySearchResult into
 // the session-shaped object the workspace expects, then route through the
@@ -1122,6 +1147,7 @@ function App() {
 // mediaId, or partId) are rejected before workspace entry so the user never
 // lands in a broken workspace that can't fetch streams or render.
 const handleSelectLibraryResult = useCallback((result) => {
+  cancelScheduledPreviewEdit()
   const validationError = validateLibraryResult(result)
   if (validationError) {
     console.warn('Rejected malformed library result:', validationError, result)
@@ -1135,7 +1161,7 @@ const handleSelectLibraryResult = useCallback((result) => {
   setSubtitlesError(null)
   setSelectedSession(session)
   navigateTo(workspaceViewForSession(session))
-}, [navigateTo, stopSessionRefresh])
+}, [navigateTo, stopSessionRefresh, cancelScheduledPreviewEdit])
 
 // Stable auth-required handler for the library search panel. setNeedsAuth is
 // stable (useState setter), so this callback keeps a stable identity across

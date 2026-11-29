@@ -629,6 +629,79 @@ func TestPreviewHandlerReturnsBeforeStreamingCallback(t *testing.T) {
 	}
 }
 
+func TestPreviewHandlerDisconnectCancelsRunnerAndReleasesCapacity(t *testing.T) {
+	plex := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/status/sessions":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"key":"movie-1","Media":[{"id":1,"duration":60000,"Part":[{"id":2}]}]}]}}`)
+		case "/library/metadata/movie-1":
+			_, _ = io.WriteString(w, `{"MediaContainer":{"Metadata":[{"Media":[{"id":1,"Part":[{"id":2,"key":"/library/parts/2/file.mp4"}]}]}]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer plex.Close()
+
+	config := Config{}
+	config.Plex.Host = plex.URL
+	application := &Application{
+		config: config, ownerEmail: "owner@example.com",
+		plexAdmin:     plexgo.New(plexgo.WithServerURL(plex.URL), plexgo.WithSecurity(config.Plex.Token)),
+		ffmpegLimiter: newFFmpegLimiter(1),
+	}
+	started := make(chan struct{})
+	runnerResult := make(chan error, 1)
+	api := &API{config: config, app: application, previewRunner: func(ctx context.Context, _, _, _, _ string, _ int, _ Codec, output io.Writer, _ AudioMode) error {
+		close(started)
+		for {
+			if _, err := output.Write(make([]byte, 64<<10)); err != nil {
+				runnerResult <- ctx.Err()
+				return err
+			}
+		}
+	}}
+	app := testAuthenticatedParamRoute(http.MethodGet, "/preview/:ratingKey/:from/:to", api.preview)
+	listener := fasthttputil.NewInmemoryListener()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- app.Listener(listener, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	defer func() {
+		_ = app.ShutdownWithTimeout(time.Second)
+		<-serveDone
+	}()
+	conn, err := listener.Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET /preview/movie-1/00:00:00/00:00:01 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("preview runner did not start")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-runnerResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runner context after client disconnect = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner did not observe disconnect")
+	}
+	acquireCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, err := application.ffmpegLimiter.acquire(acquireCtx)
+	if err != nil {
+		t.Fatalf("preview did not return shared capacity: %v", err)
+	}
+	release()
+}
+
 func TestGetStreamsSelectsSubtitleBearingPartAndUsesSubtitleOrdinal(t *testing.T) {
 	plex := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

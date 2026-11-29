@@ -538,10 +538,14 @@ func DoFfmpeg(params FfmpegParams) (string, error) {
 type previewClientDisconnectWriter struct {
 	writer       *bufio.Writer
 	cancel       context.CancelFunc
+	onOutput     func()
 	disconnected atomic.Bool
 }
 
 func (w *previewClientDisconnectWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && w.onOutput != nil {
+		w.onOutput()
+	}
 	n, err := w.writer.Write(p)
 	if err != nil {
 		w.disconnected.Store(true)
