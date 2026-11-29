@@ -1,3 +1,4 @@
+import {useEffect, useRef, useState} from "react";
 import {Box, Button, Tooltip, Typography} from "@mui/material";
 import ReactPlayer from "react-player";
 
@@ -32,6 +33,33 @@ export default function PlayerPane({
   theaterMode, onToggleTheater, autoPlay,
 }) {
   const theaterOn = !!theaterMode
+  const frameRef = useRef(null)
+  const [autoplayMuted, setAutoplayMuted] = useState(false)
+
+  useEffect(() => {
+    setAutoplayMuted(false)
+  }, [playerUrl, autoPlay])
+
+  const handlePlayerError = (err, ...rest) => {
+    // Opening a search hit starts playback with audio (sticky user activation
+    // from clicking "Open in workspace"). If the browser's autoplay policy still
+    // blocks unmuted playback, fall back to muted autoplay cleanly instead of
+    // surfacing a false "Preview failed to load" error.
+    if (autoPlay && !autoplayMuted && err?.name === 'NotAllowedError') {
+      setAutoplayMuted(true)
+      const media = frameRef.current?.querySelector('video, audio')
+      if (media) {
+        media.muted = true
+        const retry = media.play?.()
+        if (retry && typeof retry.catch === 'function') {
+          retry.catch(() => {})
+        }
+      }
+      return
+    }
+    onError?.(err, ...rest)
+  }
+
   return (
     <Box className="cs-rise">
       <Box
@@ -73,19 +101,16 @@ export default function PlayerPane({
           </Button>
         </Tooltip>
       </Box>
-      <Box className="cs-player-frame" data-stale={previewStale ? 'true' : undefined}>
+      <Box ref={frameRef} className="cs-player-frame" data-stale={previewStale ? 'true' : undefined}>
         {playerUrl ? (
           <ReactPlayer
             url={playerUrl}
             controls
-            // Search-result playback starts after async source hydration, so it
-            // is muted to satisfy browser autoplay policy. Native controls let
-            // the viewer turn sound on without a second, competing UI.
             playing={!!autoPlay}
-            muted={!!autoPlay}
+            muted={autoplayMuted}
             width="100%"
             height="100%"
-            onError={onError}
+            onError={handlePlayerError}
             onReady={onReady}
             config={{file: {attributes: {preload: "auto"}}}}
           />
