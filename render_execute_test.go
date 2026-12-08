@@ -115,6 +115,12 @@ func TestExecuteRenderSpecPassesEncodeSettings(t *testing.T) {
 	if params.SubtitleOffsetMs != -2000 {
 		t.Errorf("subtitle offset = %d, want -2000", params.SubtitleOffsetMs)
 	}
+	if !params.Watermark {
+		t.Error("render watermark = false, want enabled by default")
+	}
+	if params.WatermarkAnimMs != watermarkMaxAnimationMs {
+		t.Errorf("render watermark animation = %dms, want capped duration %dms", params.WatermarkAnimMs, watermarkMaxAnimationMs)
+	}
 	if params.OutputPath != "/out/job.mp4" {
 		t.Errorf("output path = %q, want the partial output path", params.OutputPath)
 	}

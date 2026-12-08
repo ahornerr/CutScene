@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
 	ffmpeg "github.com/u2takey/ffmpeg-go"
@@ -78,6 +79,67 @@ func TestPreviewAndRenderProduceIdenticalArgs(t *testing.T) {
 					assertNoDrift(t, "output", renderOut, previewOut)
 				})
 			}
+		}
+	}
+}
+
+// Watermarks are a deliverable-export detail, not part of the preview. Exercise
+// the shared argument builder with the render flag both on and off so the
+// preview's software and hardware filter graphs stay unchanged.
+func TestTranscodeWatermarkIsRenderOnlyAcrossCodecs(t *testing.T) {
+	for _, codec := range []Codec{CodecLibx264, CodecH264VAAPI, CodecH264NVENC} {
+		for _, sub := range []struct {
+			name  string
+			file  string
+			index int
+		}{
+			{name: "none", index: -1},
+			{name: "text", file: "/tmp/sub.srt", index: -1},
+			{name: "pgs", index: 2},
+		} {
+			t.Run(string(codec)+"/"+sub.name, func(t *testing.T) {
+				_, rendered, err := buildArgsForTest(transcodeSpec{
+					Codec: codec, Height: 720, SubtitleFile: sub.file, SubtitleIndex: sub.index,
+					Watermark: true, WatermarkAnimMs: watermarkMaxAnimationMs,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				filterGraph := fmt.Sprint(rendered["vf"], rendered["filter_complex"])
+				if !strings.Contains(filterGraph, "drawtext=") || !strings.Contains(filterGraph, "CUTSCENE") ||
+					!strings.Contains(filterGraph, "alpha=") || !strings.Contains(filterGraph, "pow(") || !strings.Contains(filterGraph, "sin(") {
+					t.Errorf("render graph does not include animated Cutscene badge: %s", filterGraph)
+				}
+
+				_, preview, err := buildArgsForTest(transcodeSpec{
+					Codec: codec, Height: defaultPreviewHeight, SubtitleFile: sub.file, SubtitleIndex: sub.index,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				previewGraph := fmt.Sprint(preview["vf"], preview["filter_complex"])
+				if strings.Contains(previewGraph, "drawtext=") || strings.Contains(previewGraph, "CUTSCENE") {
+					t.Errorf("preview graph unexpectedly includes watermark: %s", previewGraph)
+				}
+			})
+		}
+	}
+}
+
+func TestWatermarkAnimationDurationAdaptsToClipLength(t *testing.T) {
+	tests := []struct {
+		clipMs int64
+		wantMs int64
+	}{
+		{clipMs: 1, wantMs: 0},
+		{clipMs: watermarkStaticClipMs, wantMs: 0},
+		{clipMs: 300, wantMs: 100},
+		{clipMs: 2000, wantMs: 666},
+		{clipMs: 30000, wantMs: watermarkMaxAnimationMs},
+	}
+	for _, tt := range tests {
+		if got := watermarkAnimationDurationMs(tt.clipMs); got != tt.wantMs {
+			t.Errorf("watermark animation for %dms clip = %dms, want %dms", tt.clipMs, got, tt.wantMs)
 		}
 	}
 }

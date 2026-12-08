@@ -134,7 +134,9 @@ func (a *Application) executeRenderSpec(ctx context.Context, spec renderJobSpec,
 		Codec: a.config.Ffmpeg.Codec, Height: spec.Height, QP: spec.QP,
 		AudioMode:    spec.AudioMode,
 		SubtitleFile: subtitleFile, SubtitleIndex: -1, SubtitleOffsetMs: spec.SubtitleOffsetMs, Context: ctx,
-		Metadata: FfmpegParamsMetadata{Title: spec.Title},
+		Watermark:       true,
+		WatermarkAnimMs: watermarkAnimationDurationMs(spec.ToMs - spec.FromMs),
+		Metadata:        FfmpegParamsMetadata{Title: spec.Title},
 	}
 	if spec.SubtitlePGS {
 		params.SubtitleIndex = spec.SubtitleEmbeddedIndex

@@ -1160,7 +1160,7 @@ func TestNVENCTextSubtitleArgs(t *testing.T) {
 			}
 			outputArgs := ffmpeg.KwArgs{}
 
-			configureNVENCTextSubtitle(inputArgs, outputArgs, "/tmp/subtitle.srt", tt.height)
+			configureNVENCTextSubtitle(inputArgs, outputArgs, "/tmp/subtitle.srt", tt.height, false, 0)
 
 			if got := outputArgs["vf"]; got != tt.want {
 				t.Fatalf("vf = %q, want %q", got, tt.want)

@@ -203,9 +203,68 @@ type FfmpegParams struct {
 	SubtitleFile     string
 	SubtitleIndex    int // >= 0 for PGS overlay via overlay filter
 	SubtitleOffsetMs int64
+	Watermark        bool
+	WatermarkAnimMs  int64
 	OutputPath       string
 	Context          context.Context
 	Metadata         FfmpegParamsMetadata
+}
+
+// Keep the mark text-only so exports do not need a separately deployed image.
+// Relative sizing and an inset keep it legible across render dimensions.
+const cutsceneWatermarkDrawtext = "drawtext=font='DejaVu Sans':text='CUTSCENE':fontsize=max(14\\,h*0.03):fontcolor=#ffab1e@0.98:box=1:boxcolor=black@0.78:boxborderw=6"
+const cutsceneWatermarkFilter = cutsceneWatermarkDrawtext + ":x=w-text_w-max(6\\,h*0.02)-6:y=h-text_h-max(6\\,h*0.02)-6"
+
+func appendVideoFilter(filters, filter string) string {
+	if filter == "" {
+		return filters
+	}
+	if filters == "" {
+		return filter
+	}
+	return filters + "," + filter
+}
+
+const (
+	watermarkMaxAnimationMs int64 = 900
+	watermarkStaticClipMs   int64 = 200
+)
+
+// Give ordinary clips a full, quick entrance; very short clips skip movement
+// so the badge does not disappear in an export with only a frame or two.
+func watermarkAnimationDurationMs(clipDurationMs int64) int64 {
+	if clipDurationMs <= watermarkStaticClipMs {
+		return 0
+	}
+	duration := clipDurationMs / 3
+	if duration > watermarkMaxAnimationMs {
+		duration = watermarkMaxAnimationMs
+	}
+	return duration
+}
+
+func watermarkFilter(enabled bool, animationMs int64) string {
+	if !enabled {
+		return ""
+	}
+	if animationMs <= 0 {
+		return cutsceneWatermarkFilter
+	}
+	total := float64(animationMs) / 1000
+	entry := total * 0.55
+	reboundEnd := total * 0.75
+	pulseStart := total * 0.75
+	pulseEnd := total * 0.90
+	baseX := "w-text_w-max(6\\,h*0.02)-6"
+	x := fmt.Sprintf(
+		"%s+if(lt(t\\,%.3f)\\,w*0.46*pow(1-t/%.3f\\,2)-w*0.12*sin(PI*t/%.3f)\\,if(lt(t\\,%.3f)\\,-w*0.035*sin(PI*(t-%.3f)/%.3f)\\,0))",
+		baseX, entry, entry, entry, reboundEnd, entry, reboundEnd-entry,
+	)
+	alpha := fmt.Sprintf(
+		"if(lt(t\\,%.3f)\\,0.45+0.55*t/%.3f\\,if(lt(t\\,%.3f)\\,1\\,if(lt(t\\,%.3f)\\,0.72+0.28*(t-%.3f)/%.3f\\,1)))",
+		entry, entry, pulseStart, pulseEnd, pulseStart, pulseEnd-pulseStart,
+	)
+	return fmt.Sprintf("%s:x=%s:y=h-text_h-max(6\\,h*0.02)-6:alpha=%s", cutsceneWatermarkDrawtext, x, alpha)
 }
 
 func subtitleOverlayFilter(index int, offsetMs int64, suffix string) string {
@@ -236,7 +295,7 @@ type FfmpegParamsMetadata struct {
 	Year         int
 }
 
-func configureNVENCTextSubtitle(inputArgs, outputArgs ffmpeg.KwArgs, subtitleFile string, height int) {
+func configureNVENCTextSubtitle(inputArgs, outputArgs ffmpeg.KwArgs, subtitleFile string, height int, watermark bool, watermarkAnimMs int64) {
 	// Text subtitles are rendered in software. Do not ask FFmpeg to decode the
 	// source into CUDA frames before the subtitles filter runs; this also keeps
 	// Main10 sources available to the software filter as 8-bit frames.
@@ -244,9 +303,14 @@ func configureNVENCTextSubtitle(inputArgs, outputArgs ffmpeg.KwArgs, subtitleFil
 	delete(inputArgs, "hwaccel_output_format")
 	delete(inputArgs, "extra_hw_frames")
 
-	vf := fmt.Sprintf("%s,format=yuv420p,hwupload_cuda", subtitlesFilter(subtitleFile))
+	vf := subtitlesFilter(subtitleFile)
+	vf = appendVideoFilter(vf, "format=yuv420p")
+	if watermark {
+		vf = appendVideoFilter(vf, watermarkFilter(true, watermarkAnimMs))
+	}
+	vf = appendVideoFilter(vf, "hwupload_cuda")
 	if height > 0 {
-		vf += fmt.Sprintf(",scale_cuda=-2:%d", height)
+		vf = appendVideoFilter(vf, fmt.Sprintf("scale_cuda=-2:%d", height))
 	}
 	outputArgs["vf"] = vf
 }
@@ -300,6 +364,8 @@ type transcodeSpec struct {
 	SubtitleFile       string
 	SubtitleIndex      int // >= 0 for PGS overlay via the overlay filter
 	SubtitleOffsetMs   int64
+	Watermark          bool // rendered exports only; previews deliberately leave this off
+	WatermarkAnimMs    int64
 	FragmentedOutput   bool // stream with fragmented MP4 instead of a seekable file
 	MetadataTags       []string
 	StripInputChapters bool
@@ -353,14 +419,55 @@ func buildTranscodeArgs(spec transcodeSpec, inputArgs, outputArgs ffmpeg.KwArgs)
 	switch spec.Codec {
 	case CodecH264VAAPI:
 		if spec.SubtitleIndex >= 0 {
-			outputArgs["filter_complex"] = subtitleOverlayFilter(spec.SubtitleIndex, spec.SubtitleOffsetMs, ",format=nv12,hwupload,"+scaleVAAPIFilter(spec.Height)+"[out]")
+			suffix := ""
+			if spec.Watermark {
+				delete(inputArgs, "hwaccel")
+				delete(inputArgs, "hwaccel_device")
+				delete(inputArgs, "hwaccel_output_format")
+				suffix = appendVideoFilter(suffix, "format=yuv420p")
+				suffix = appendVideoFilter(suffix, watermarkFilter(true, spec.WatermarkAnimMs))
+			}
+			suffix = appendVideoFilter(suffix, "format=nv12")
+			suffix = appendVideoFilter(suffix, "hwupload")
+			suffix = appendVideoFilter(suffix, scaleVAAPIFilter(spec.Height))
+			outputArgs["filter_complex"] = subtitleOverlayFilter(spec.SubtitleIndex, spec.SubtitleOffsetMs, ","+suffix+"[out]")
 			outputArgs["map"] = []string{"[out]", "0:a:0?"}
-			delete(inputArgs, "hwaccel_output_format")
+			if !spec.Watermark {
+				delete(inputArgs, "hwaccel_output_format")
+			}
 		} else if spec.SubtitleFile != "" {
 			delete(inputArgs, "hwaccel_output_format")
-			outputArgs["vf"] = fmt.Sprintf("%s,format=nv12,hwupload,%s", subtitlesFilter(spec.SubtitleFile), scaleVAAPIFilter(spec.Height))
+			if spec.Watermark {
+				delete(inputArgs, "hwaccel")
+				delete(inputArgs, "hwaccel_device")
+			}
+			vf := subtitlesFilter(spec.SubtitleFile)
+			if spec.Watermark {
+				vf = appendVideoFilter(vf, "format=yuv420p")
+			}
+			vf = appendVideoFilter(vf, watermarkFilter(spec.Watermark, spec.WatermarkAnimMs))
+			vf = appendVideoFilter(vf, "format=nv12")
+			vf = appendVideoFilter(vf, "hwupload")
+			vf = appendVideoFilter(vf, scaleVAAPIFilter(spec.Height))
+			outputArgs["vf"] = vf
 		} else {
-			outputArgs["vf"] = "hwupload," + scaleVAAPIFilter(spec.Height)
+			if !spec.Watermark {
+				// Keep the preview path byte-for-byte unchanged.
+				outputArgs["vf"] = "hwupload," + scaleVAAPIFilter(spec.Height)
+			} else {
+				// Draw the mark on normalized software frames, then upload
+				// them for VAAPI scaling/encoding. This avoids hardware-frame
+				// pixel-format restrictions on 10-bit and unusual sources.
+				delete(inputArgs, "hwaccel")
+				delete(inputArgs, "hwaccel_device")
+				delete(inputArgs, "hwaccel_output_format")
+				vf := "format=yuv420p"
+				vf = appendVideoFilter(vf, watermarkFilter(true, spec.WatermarkAnimMs))
+				vf = appendVideoFilter(vf, "format=nv12")
+				vf = appendVideoFilter(vf, "hwupload")
+				vf = appendVideoFilter(vf, scaleVAAPIFilter(spec.Height))
+				outputArgs["vf"] = vf
+			}
 		}
 		outputArgs["compression_level"] = "0"
 	case CodecH264NVENC:
@@ -371,18 +478,22 @@ func buildTranscodeArgs(spec transcodeSpec, inputArgs, outputArgs ffmpeg.KwArgs)
 		delete(inputArgs, "hwaccel_output_format")
 		delete(inputArgs, "extra_hw_frames")
 		if spec.SubtitleIndex >= 0 {
-			suffix := ",format=yuv420p,hwupload_cuda"
+			suffix := "format=yuv420p"
+			suffix = appendVideoFilter(suffix, watermarkFilter(spec.Watermark, spec.WatermarkAnimMs))
+			suffix = appendVideoFilter(suffix, "hwupload_cuda")
 			if filter := scaleCUDAFilter(spec.Height); filter != "" {
-				suffix += "," + filter
+				suffix = appendVideoFilter(suffix, filter)
 			}
-			outputArgs["filter_complex"] = subtitleOverlayFilter(spec.SubtitleIndex, spec.SubtitleOffsetMs, suffix+"[out]")
+			outputArgs["filter_complex"] = subtitleOverlayFilter(spec.SubtitleIndex, spec.SubtitleOffsetMs, ","+suffix+"[out]")
 			outputArgs["map"] = []string{"[out]", "0:a:0?"}
 		} else if spec.SubtitleFile != "" {
-			configureNVENCTextSubtitle(inputArgs, outputArgs, spec.SubtitleFile, spec.Height)
+			configureNVENCTextSubtitle(inputArgs, outputArgs, spec.SubtitleFile, spec.Height, spec.Watermark, spec.WatermarkAnimMs)
 		} else {
-			vf := "format=yuv420p,hwupload_cuda"
+			vf := "format=yuv420p"
+			vf = appendVideoFilter(vf, watermarkFilter(spec.Watermark, spec.WatermarkAnimMs))
+			vf = appendVideoFilter(vf, "hwupload_cuda")
 			if filter := scaleCUDAFilter(spec.Height); filter != "" {
-				vf += "," + filter
+				vf = appendVideoFilter(vf, filter)
 			}
 			outputArgs["vf"] = vf
 		}
@@ -399,7 +510,12 @@ func buildTranscodeArgs(spec transcodeSpec, inputArgs, outputArgs ffmpeg.KwArgs)
 	default:
 		if spec.SubtitleIndex >= 0 {
 			suffix := "[out]"
-			if filter := scaleSoftwareFilter(spec.Height); filter != "" {
+			filter := scaleSoftwareFilter(spec.Height)
+			if spec.Watermark {
+				filter = appendVideoFilter(filter, "format=yuv420p")
+			}
+			filter = appendVideoFilter(filter, watermarkFilter(spec.Watermark, spec.WatermarkAnimMs))
+			if filter != "" {
 				suffix = "," + filter + suffix
 			}
 			outputArgs["filter_complex"] = subtitleOverlayFilter(spec.SubtitleIndex, spec.SubtitleOffsetMs, suffix)
@@ -412,6 +528,10 @@ func buildTranscodeArgs(spec transcodeSpec, inputArgs, outputArgs ffmpeg.KwArgs)
 				}
 				vf += subtitlesFilter(spec.SubtitleFile)
 			}
+			if spec.Watermark {
+				vf = appendVideoFilter(vf, "format=yuv420p")
+			}
+			vf = appendVideoFilter(vf, watermarkFilter(spec.Watermark, spec.WatermarkAnimMs))
 			if vf != "" {
 				outputArgs["vf"] = vf
 			}
@@ -492,6 +612,8 @@ func DoFfmpeg(params FfmpegParams) (string, error) {
 		SubtitleFile:       params.SubtitleFile,
 		SubtitleIndex:      params.SubtitleIndex,
 		SubtitleOffsetMs:   params.SubtitleOffsetMs,
+		Watermark:          params.Watermark,
+		WatermarkAnimMs:    params.WatermarkAnimMs,
 		MetadataTags:       metadataArr,
 		StripInputChapters: true,
 		StripInputMetadata: true,
