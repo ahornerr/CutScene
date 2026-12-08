@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 80" role="img" aria-labelledby="title">
+  <title id="title">Cutscene</title>
+  <rect width="320" height="80" fill="#000" fill-opacity=".78"/>
+  <text
+    x="14"
+    y="56"
+    fill="#ffab1e"
+    font-family="DejaVu Sans, sans-serif"
+    font-size="44"
+  >CUTSCENE</text>
+</svg>
